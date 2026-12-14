@@ -37,6 +37,7 @@ enum Msg {
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Monitor,
+    Live,
     Desain,
     Provisioning,
     Flash,
@@ -69,6 +70,18 @@ struct App {
     prov_status: String,
     export_status: String,
     textures: std::collections::HashMap<String, egui::TextureHandle>,
+    live_usb: bool,          // true=USB serial, false=WiFi HTTP
+    live_pin: u8,
+    live_pwm: u8,
+    live_log: Vec<String>,
+    live_auto: bool,
+    live_last: std::time::Instant,
+    sensor_type: String,
+    sensor_pin: u8,
+    sensor_auto: bool,
+    mqtt_broker: String,
+    mqtt_port: String,
+    mqtt_topic: String,
 }
 
 impl App {
@@ -101,6 +114,18 @@ impl App {
             prov_status: String::new(),
             export_status: String::new(),
             textures: std::collections::HashMap::new(),
+            live_usb: true,
+            live_pin: 4,
+            live_pwm: 128,
+            live_log: Vec::new(),
+            live_auto: false,
+            live_last: std::time::Instant::now(),
+            sensor_type: "DHT22".into(),
+            sensor_pin: 4,
+            sensor_auto: false,
+            mqtt_broker: "broker.hivemq.com".into(),
+            mqtt_port: "1883".into(),
+            mqtt_topic: "espscope/telemetry".into(),
         };
         app.refresh_ports();
         app
@@ -264,6 +289,41 @@ impl App {
                 }
             }
         });
+    }
+
+
+    fn live_cmd(&mut self, serial: String, http_query: String) {
+        if self.live_usb {
+            self.live_log.push(format!("> {serial}"));
+            self.serial_cmd(serial, 2);
+        } else {
+            let ip = self.ip.clone();
+            self.live_log.push(format!("> http://{ip}/api/gpio?{http_query}"));
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let addr = format!("{ip}:80");
+                let msg = match addr.parse::<std::net::SocketAddr>() {
+                    Ok(sa) => match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+                        Ok(mut st) => {
+                            let _ = st.set_read_timeout(Some(Duration::from_secs(3)));
+                            let req = format!(
+                                "GET /api/gpio?{http_query} HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = st.write_all(req.as_bytes());
+                            let mut body = String::new();
+                            let _ = st.read_to_string(&mut body);
+                            body.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string()
+                        }
+                        Err(e) => format!("gagal konek {ip}: {e}"),
+                    },
+                    Err(_) => format!("IP tidak valid: {ip}"),
+                };
+                let _ = tx.send(Msg::ProvDone(msg));
+            });
+        }
+        if self.live_log.len() > 60 {
+            self.live_log.drain(0..20);
+        }
     }
 
     fn run_pio(&mut self, upload: bool) {
@@ -560,6 +620,7 @@ impl eframe::App for App {
                 ui.heading("ESPScope");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
+                ui.selectable_value(&mut self.tab, Tab::Live, "Live Control");
                 ui.selectable_value(&mut self.tab, Tab::Desain, "Automatic Design");
                 ui.selectable_value(&mut self.tab, Tab::Provisioning, "WiFi Provisioning");
                 ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
@@ -618,6 +679,226 @@ impl eframe::App for App {
                 ui.add_space(16.0);
                 ui.separator();
                 download_mode_note(ui);
+            }
+            Tab::Live => {
+              egui::ScrollArea::vertical().id_salt("live-page").auto_shrink([false,false]).show(ui, |ui| {
+                ui.heading("Live Control — interaksi langsung dengan ESP32");
+                ui.label("Pilih koneksi, pilih port GPIO yang mau dipakai, lalu kendalikan langsung: mode pin, tombol ON/OFF, PWM, baca input/analog.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Koneksi:");
+                    ui.selectable_value(&mut self.live_usb, true, "USB serial");
+                    ui.selectable_value(&mut self.live_usb, false, "WiFi (HTTP)");
+                    if self.live_usb {
+                        ui.label("Port:");
+                        egui::ComboBox::from_id_salt("live-port")
+                            .selected_text(if self.port.is_empty() { "(tidak ada)" } else { &self.port })
+                            .show_ui(ui, |ui| {
+                                for p in self.ports.clone() {
+                                    ui.selectable_value(&mut self.port, p.clone(), p);
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_ports();
+                        }
+                    } else {
+                        ui.label("IP ESP32:");
+                        ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    }
+                    if ui.button("PING board").clicked() {
+                        self.live_cmd("PING".into(), "pin=4&mode=in".into());
+                    }
+                });
+                ui.add_space(8.0);
+                ui.strong(format!("Pilih port GPIO (board {}):", BOARDS[self.board_idx].name));
+                ui.horizontal_wrapped(|ui| {
+                    for &pin in BOARDS[self.board_idx].gpio {
+                        let label = format!("GPIO{pin}");
+                        if ui
+                            .selectable_label(self.live_pin == pin, label)
+                            .clicked()
+                        {
+                            self.live_pin = pin;
+                        }
+                    }
+                });
+                ui.weak(format!("Pin cadangan jangan dipakai: {}", BOARDS[self.board_idx].reserved));
+                ui.add_space(10.0);
+                let pin = self.live_pin;
+                ui.horizontal(|ui| {
+                    ui.strong(format!("GPIO{pin} mode:"));
+                    if ui.button("INPUT").clicked() {
+                        self.live_cmd(format!("PINMODE {pin} IN"), format!("pin={pin}&mode=in"));
+                    }
+                    if ui.button("INPUT_PULLUP").clicked() {
+                        self.live_cmd(format!("PINMODE {pin} PULLUP"), format!("pin={pin}&mode=pullup"));
+                    }
+                    if ui.button("OUTPUT").clicked() {
+                        self.live_cmd(format!("PINMODE {pin} OUT"), format!("pin={pin}&mode=out"));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Output digital:");
+                    if ui.add(egui::Button::new("🟢 ON (HIGH)").min_size(egui::vec2(130.0, 36.0))).clicked() {
+                        self.live_cmd(format!("WRITE {pin} 1"), format!("pin={pin}&value=1"));
+                    }
+                    if ui.add(egui::Button::new("⚫ OFF (LOW)").min_size(egui::vec2(130.0, 36.0))).clicked() {
+                        self.live_cmd(format!("WRITE {pin} 0"), format!("pin={pin}&value=0"));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.strong("PWM:");
+                    ui.add(egui::Slider::new(&mut self.live_pwm, 0..=255).text("duty"));
+                    if ui.button("Terapkan PWM").clicked() {
+                        let d = self.live_pwm;
+                        self.live_cmd(format!("PWM {pin} {d}"), format!("pin={pin}&pwm={d}"));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Baca:");
+                    if ui.button("Baca digital").clicked() {
+                        self.live_cmd(format!("READ {pin}"), format!("pin={pin}&mode=in"));
+                    }
+                    if ui.button("Baca analog (ADC)").clicked() {
+                        self.live_cmd(format!("ADC {pin}"), format!("pin={pin}&adc=1"));
+                    }
+                    ui.checkbox(&mut self.live_auto, "Baca digital otomatis tiap 1 detik");
+                });
+                if self.live_auto && self.live_last.elapsed() > Duration::from_secs(1) {
+                    self.live_last = std::time::Instant::now();
+                    self.live_cmd(format!("READ {pin}"), format!("pin={pin}&mode=in"));
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.strong("Hasil / log:");
+                if !self.prov_status.is_empty() {
+                    ui.monospace(&self.prov_status);
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("live-log")
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for l in &self.live_log {
+                            ui.monospace(l);
+                        }
+                        for l in self.log.iter().rev().take(12).rev() {
+                            ui.monospace(l);
+                        }
+                    });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("🌡 Sensor langsung");
+                ui.horizontal(|ui| {
+                    ui.label("Jenis sensor:");
+                    egui::ComboBox::from_id_salt("sensor-type")
+                        .selected_text(self.sensor_type.clone())
+                        .show_ui(ui, |ui| {
+                            for t in ["DHT22", "DHT11", "DS18B20", "BME280"] {
+                                ui.selectable_value(&mut self.sensor_type, t.into(), t);
+                            }
+                        });
+                    ui.label("Pin data:");
+                    egui::ComboBox::from_id_salt("sensor-pin")
+                        .selected_text(format!("GPIO{}", self.sensor_pin))
+                        .show_ui(ui, |ui| {
+                            for &pin in BOARDS[self.board_idx].gpio {
+                                ui.selectable_value(&mut self.sensor_pin, pin, format!("GPIO{pin}"));
+                            }
+                        });
+                    if ui.button("Set sensor").clicked() {
+                        let (t, sp) = (self.sensor_type.clone(), self.sensor_pin);
+                        self.live_cmd(
+                            format!("SENSOR {t} {sp}"),
+                            format!("pin={sp}&mode=in"),
+                        );
+                    }
+                    if ui.button("Baca sensor").clicked() {
+                        let (t, sp) = (self.sensor_type.clone(), self.sensor_pin);
+                        self.live_cmd(
+                            "SENSOR READ".into(),
+                            format!("pin={sp}&mode=in"),
+                        );
+                        let _ = t;
+                    }
+                    ui.checkbox(&mut self.sensor_auto, "Otomatis tiap 2 detik");
+                });
+                ui.weak("DHT22/DHT11: DATA ke pin pilihan + pull-up 10k ke 3V3. DS18B20: DQ + pull-up 4.7k. BME280: I2C SDA GPIO8 SCL GPIO9 (pin data diabaikan). Nilai tampil di log hasil di bawah (SENSOR {temp_c, humidity, pressure_hpa}).");
+                if self.sensor_auto && self.live_last.elapsed() > Duration::from_secs(2) {
+                    self.live_last = std::time::Instant::now();
+                    self.live_cmd("SENSOR READ".into(), "pin=4&mode=in".into());
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("🖥 Preview tampilan LCD 320×240");
+                ui.weak("Perkiraan tampilan di LCD (layout bawaan). Nilai mengikuti status terakhir yang terbaca.");
+                {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(400.0, 300.0),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(15, 23, 42));
+                    painter.rect_stroke(rect, 8.0, egui::Stroke::new(3.0, egui::Color32::from_rgb(51, 65, 85)));
+                    let st = if self.status.ok { self.status.status.clone() } else { "SEHAT".into() };
+                    let panel = if self.status.ok { self.status.panel.clone() } else { "Panel".into() };
+                    painter.text(egui::pos2(rect.center().x, rect.top() + 36.0),
+                        egui::Align2::CENTER_CENTER, panel,
+                        egui::FontId::proportional(20.0), egui::Color32::from_rgb(148, 163, 184));
+                    painter.text(egui::pos2(rect.center().x, rect.top() + 110.0),
+                        egui::Align2::CENTER_CENTER, &st,
+                        egui::FontId::proportional(52.0), status_color(&st));
+                    let sensor_line = self.log.iter().rev()
+                        .find(|l| l.contains("SENSOR {"))
+                        .map(|l| l.clone())
+                        .unwrap_or_else(|| "sensor: -- °C".into());
+                    painter.text(egui::pos2(rect.center().x, rect.top() + 180.0),
+                        egui::Align2::CENTER_CENTER, sensor_line.chars().take(52).collect::<String>(),
+                        egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                    painter.text(egui::pos2(rect.center().x, rect.bottom() - 34.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("IP {} · {} dBm", if self.status.ok { &self.status.ip } else { "192.168.4.1" }, self.status.rssi),
+                        egui::FontId::proportional(14.0), egui::Color32::from_rgb(148, 163, 184));
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("📡 MQTT — data yang dikirim ke broker");
+                ui.horizontal(|ui| {
+                    ui.label("Broker:");
+                    ui.add(egui::TextEdit::singleline(&mut self.mqtt_broker).desired_width(200.0));
+                    ui.label("Port:");
+                    ui.add(egui::TextEdit::singleline(&mut self.mqtt_port).desired_width(60.0));
+                    ui.label("Topic:");
+                    ui.add(egui::TextEdit::singleline(&mut self.mqtt_topic).desired_width(200.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Simpan setting MQTT ke board").clicked() {
+                        let cmd = format!("MQTT {} {} {}", self.mqtt_broker, self.mqtt_port, self.mqtt_topic);
+                        self.live_cmd(cmd, "pin=4&mode=in".into());
+                    }
+                    if ui.button("Preview payload").clicked() {
+                        self.live_cmd("MQTTPREVIEW".into(), "pin=4&mode=in".into());
+                    }
+                    if ui.button("Publish sekarang").clicked() {
+                        self.live_cmd("MQTTPUB".into(), "pin=4&mode=in".into());
+                    }
+                });
+                ui.weak(format!(
+                    "Contoh payload ke topic {}:\n{{\"panel\":\"...\",\"status\":\"{}\",\"no_closed\":false,\"nc_closed\":true,\"sensor\":{{\"type\":\"{}\",\"temp_c\":28.4,\"humidity\":65.0}},\"ip\":\"...\",\"rssi\":-55,\"uptime_s\":1234}}",
+                    self.mqtt_topic,
+                    if self.status.ok { &self.status.status } else { "SEHAT" },
+                    self.sensor_type
+                ));
+                ui.weak("Preview asli dari board tampil di log hasil (MQTTPREVIEW ...). Publish butuh WiFi board sudah konek ke internet/LAN broker.");
+                ui.add_space(8.0);
+                ui.weak("Contoh: LED/resistor di GPIO4 -> OUTPUT -> ON/OFF. Button ke GND -> INPUT_PULLUP -> Baca digital (ditekan=0). Potensio di pin ADC1 -> Baca analog.");
+                });
             }
             Tab::Desain => {
               egui::ScrollArea::vertical()

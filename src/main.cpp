@@ -9,6 +9,12 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <HTTPUpdateServer.h>
+#include <DHT.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Wire.h>
+#include <Adafruit_BME280.h>
+#include <PubSubClient.h>
 
 static const int PIN_NO = 18;
 static const int PIN_NC = 17;  // GPIO19/20 dipakai USB native S3
@@ -321,6 +327,138 @@ static void lcdTouchPoll() {
 }
 #endif  // WITH_LCD
 
+
+
+// ================= Sensor langsung + MQTT =================
+// Serial: SENSOR DHT22|DHT11|DS18B20 <pin> | SENSOR BME280 | SENSOR READ
+//         MQTT <broker> <port> <topic> | MQTTPUB | MQTTPREVIEW
+// HTTP:   /api/sensor?type=dht22&pin=4 | /api/mqtt (preview payload)
+static String sensorType = "";
+static int sensorPin = -1;
+static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
+static uint32_t sensorAt = 0;
+static DHT* dht = nullptr;
+static OneWire* oneWire = nullptr;
+static DallasTemperature* dallas = nullptr;
+static Adafruit_BME280 bme;
+static bool bmeOk = false;
+static String mqttBroker = "", mqttTopic = "espscope/telemetry";
+static int mqttPort = 1883;
+static WiFiClient mqttNet;
+static PubSubClient mqtt(mqttNet);
+
+static String sensorJson() {
+  String j = "{\"type\":\"" + sensorType + "\",\"pin\":" + String(sensorPin);
+  j += ",\"temp_c\":" + (isnan(sensorTemp) ? String("null") : String(sensorTemp, 1));
+  j += ",\"humidity\":" + (isnan(sensorHum) ? String("null") : String(sensorHum, 1));
+  j += ",\"pressure_hpa\":" + (isnan(sensorPress) ? String("null") : String(sensorPress, 1));
+  j += ",\"age_s\":" + String(sensorAt ? (millis() - sensorAt) / 1000 : -1) + "}";
+  return j;
+}
+static bool sensorSetup(const String& type, int pin) {
+  sensorType = type; sensorPin = pin;
+  sensorTemp = sensorHum = sensorPress = NAN;
+  if (type == "DHT22" || type == "DHT11") {
+    if (dht) delete dht;
+    dht = new DHT(pin, type == "DHT22" ? DHT22 : DHT11);
+    dht->begin();
+    return true;
+  }
+  if (type == "DS18B20") {
+    if (dallas) delete dallas;
+    if (oneWire) delete oneWire;
+    oneWire = new OneWire(pin);
+    dallas = new DallasTemperature(oneWire);
+    dallas->begin();
+    return true;
+  }
+  if (type == "BME280") {
+    Wire.begin(8, 9);
+    bmeOk = bme.begin(0x76) || bme.begin(0x77);
+    return bmeOk;
+  }
+  return false;
+}
+static String sensorRead() {
+  if (sensorType == "DHT22" || sensorType == "DHT11") {
+    if (!dht) return "ERR sensor belum diset";
+    float h = dht->readHumidity(), t = dht->readTemperature();
+    if (!isnan(t)) sensorTemp = t;
+    if (!isnan(h)) sensorHum = h;
+  } else if (sensorType == "DS18B20") {
+    if (!dallas) return "ERR sensor belum diset";
+    dallas->requestTemperatures();
+    float t = dallas->getTempCByIndex(0);
+    if (t > -100) sensorTemp = t;
+  } else if (sensorType == "BME280") {
+    if (!bmeOk) return "ERR BME280 tidak terdeteksi di I2C 0x76/0x77";
+    sensorTemp = bme.readTemperature();
+    sensorHum = bme.readHumidity();
+    sensorPress = bme.readPressure() / 100.0f;
+  } else return "ERR sensor belum diset (SENSOR DHT22 <pin>)";
+  sensorAt = millis();
+  return "SENSOR " + sensorJson();
+}
+static String mqttPayload() {
+  String j = "{\"panel\":\"" + cfgName + "\",\"status\":\"" + state + "\"";
+  j += ",\"no_closed\":" + String(noClosed ? "true" : "false");
+  j += ",\"nc_closed\":" + String(ncClosed ? "true" : "false");
+  j += ",\"sensor\":" + sensorJson();
+  j += ",\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\"";
+  j += ",\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
+  j += ",\"uptime_s\":" + String((millis() - bootMs) / 1000) + "}";
+  return j;
+}
+static String mqttPublish() {
+  if (mqttBroker.isEmpty()) return "ERR broker belum diset (MQTT <broker> <port> <topic>)";
+  if (WiFi.status() != WL_CONNECTED) return "ERR WiFi belum konek";
+  mqtt.setServer(mqttBroker.c_str(), mqttPort);
+  String cid = "espscope-" + WiFi.macAddress();
+  cid.replace(":", "");
+  if (!mqtt.connected() && !mqtt.connect(cid.c_str()))
+    return "ERR MQTT connect gagal rc=" + String(mqtt.state());
+  String payload = mqttPayload();
+  bool ok = mqtt.publish(mqttTopic.c_str(), payload.c_str());
+  mqtt.loop();
+  return String(ok ? "OK MQTTPUB " : "ERR MQTTPUB gagal ") + mqttTopic + " " + payload;
+}
+
+// ================= Kontrol GPIO langsung =================
+// Serial: PINMODE <gpio> IN|OUT|PULLUP | WRITE <gpio> 0|1 | READ <gpio>
+//         PWM <gpio> <duty 0-255> [freq] | ADC <gpio>
+// HTTP:   /api/gpio?pin=4&mode=out&value=1 | ?pin=4&mode=in | ?pin=4&pwm=128
+static bool gpioAllowed(int pin) {
+  if (pin < 1 || pin > 48) return false;
+  if (pin == 19 || pin == 20) return false;          // USB native
+  if (pin == 43 || pin == 44) return false;          // UART0
+  if (pin >= 26 && pin <= 32) return false;          // flash/PSRAM
+  return true;
+}
+static String gpioCmd(const String& cmd, int pin, const String& arg, int val) {
+  if (!gpioAllowed(pin)) return "ERR pin " + String(pin) + " cadangan/tidak aman";
+  if (cmd == "PINMODE") {
+    if (arg == "OUT") pinMode(pin, OUTPUT);
+    else if (arg == "PULLUP") pinMode(pin, INPUT_PULLUP);
+    else pinMode(pin, INPUT);
+    return "OK PINMODE " + String(pin) + " " + arg;
+  }
+  if (cmd == "WRITE") {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, val ? HIGH : LOW);
+    return "OK WRITE " + String(pin) + " " + String(val ? 1 : 0);
+  }
+  if (cmd == "READ") return "READ " + String(pin) + " " + String(digitalRead(pin));
+  if (cmd == "ADC") return "ADC " + String(pin) + " " + String(analogRead(pin)) +
+                            " " + String(analogReadMilliVolts(pin)) + "mV";
+  if (cmd == "PWM") {
+    int duty = constrain(val, 0, 255);
+    ledcAttach(pin, 5000, 8);
+    ledcWrite(pin, duty);
+    return "OK PWM " + String(pin) + " " + String(duty);
+  }
+  return "ERR perintah GPIO tidak dikenal";
+}
+
 // ================= Provisioning via USB serial =================
 // Protokol baris (115200): PING | SCAN | WIFI<tab>ssid<tab>password | STATUS
 // Dipakai GUI desktop: deteksi board -> scan WiFi -> kirim SSID/password.
@@ -362,6 +500,40 @@ static void serialProvisionPoll() {
           Serial.println("WIFI_OK " + WiFi.localIP().toString());
         else
           Serial.println("WIFI_FAIL timeout, cek SSID/password");
+      } else if (line.startsWith("PINMODE ") || line.startsWith("WRITE ") ||
+                 line.startsWith("READ ") || line.startsWith("PWM ") ||
+                 line.startsWith("ADC ")) {
+        // format: CMD <gpio> [arg]
+        int sp1 = line.indexOf(' ');
+        int sp2 = line.indexOf(' ', sp1 + 1);
+        String cmd = line.substring(0, sp1);
+        int pin = line.substring(sp1 + 1, sp2 > 0 ? sp2 : line.length()).toInt();
+        String arg = sp2 > 0 ? line.substring(sp2 + 1) : "";
+        Serial.println(gpioCmd(cmd, pin, arg, arg.toInt()));
+      } else if (line.startsWith("SENSOR ")) {
+        // SENSOR DHT22 4 | SENSOR BME280 | SENSOR READ
+        String rest = line.substring(7);
+        int sp = rest.indexOf(' ');
+        String type = sp > 0 ? rest.substring(0, sp) : rest;
+        int pin = sp > 0 ? rest.substring(sp + 1).toInt() : -1;
+        if (type == "READ") Serial.println(sensorRead());
+        else if (sensorSetup(type, pin)) Serial.println("OK SENSOR " + type + " pin " + String(pin));
+        else Serial.println("ERR SENSOR setup gagal: " + type);
+      } else if (line.startsWith("MQTT ")) {
+        // MQTT <broker> <port> <topic>
+        String rest = line.substring(5);
+        int s1 = rest.indexOf(' '), s2 = rest.indexOf(' ', s1 + 1);
+        mqttBroker = rest.substring(0, s1);
+        mqttPort = rest.substring(s1 + 1, s2).toInt();
+        mqttTopic = rest.substring(s2 + 1);
+        prefs.putString("mqtt_broker", mqttBroker);
+        prefs.putInt("mqtt_port", mqttPort);
+        prefs.putString("mqtt_topic", mqttTopic);
+        Serial.println("OK MQTT " + mqttBroker + ":" + String(mqttPort) + " " + mqttTopic);
+      } else if (line == "MQTTPUB") {
+        Serial.println(mqttPublish());
+      } else if (line == "MQTTPREVIEW") {
+        Serial.println("MQTTPREVIEW " + mqttTopic + " " + mqttPayload());
       } else if (line == "STATUS") {
         Serial.println("STATUS " + jsonStatus());
       } else {
@@ -385,6 +557,9 @@ void setup() {
   cfgPass = prefs.getString("pass", "");
   cfgName = prefs.getString("name", "Panel SPD");
   cfgWebhook = prefs.getString("hook", "");
+  mqttBroker = prefs.getString("mqtt_broker", "");
+  mqttPort = prefs.getInt("mqtt_port", 1883);
+  mqttTopic = prefs.getString("mqtt_topic", "espscope/telemetry");
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID);
@@ -394,6 +569,35 @@ void setup() {
   server.on("/", []() { server.send_P(200, "text/html", PAGE); });
   server.on("/api/status", []() { server.send(200, "application/json", jsonStatus()); });
   server.on("/api/log", []() { server.send(200, "text/plain", logBuf); });
+  server.on("/api/gpio", []() {
+    int pin = server.arg("pin").toInt();
+    String out;
+    if (server.hasArg("pwm")) out = gpioCmd("PWM", pin, "", server.arg("pwm").toInt());
+    else if (server.hasArg("value")) out = gpioCmd("WRITE", pin, "", server.arg("value").toInt());
+    else if (server.arg("mode") == "out") out = gpioCmd("PINMODE", pin, "OUT", 0);
+    else if (server.arg("mode") == "pullup") out = gpioCmd("PINMODE", pin, "PULLUP", 0);
+    else if (server.hasArg("adc")) out = gpioCmd("ADC", pin, "", 0);
+    else { gpioCmd("PINMODE", pin, "IN", 0); out = gpioCmd("READ", pin, "", 0); }
+    server.send(200, "text/plain", out);
+  });
+  server.on("/api/sensor", []() {
+    if (server.hasArg("type")) {
+      String t = server.arg("type"); t.toUpperCase();
+      sensorSetup(t, server.arg("pin").toInt());
+    }
+    server.send(200, "application/json", sensorRead().substring(7));
+  });
+  server.on("/api/mqtt", []() {
+    if (server.hasArg("broker")) {
+      mqttBroker = server.arg("broker");
+      mqttPort = server.arg("port").toInt();
+      if (server.hasArg("topic")) mqttTopic = server.arg("topic");
+    }
+    if (server.hasArg("publish")) { server.send(200, "text/plain", mqttPublish()); return; }
+    server.send(200, "application/json",
+      "{\"broker\":\"" + mqttBroker + "\",\"port\":" + String(mqttPort) +
+      ",\"topic\":\"" + mqttTopic + "\",\"payload\":" + mqttPayload() + "}");
+  });
   server.on("/config", []() { server.send(200, "text/html", configPage()); });
   server.on("/save", HTTP_POST, []() {
     prefs.putString("name", server.arg("name"));
