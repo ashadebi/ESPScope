@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=SPD Monitor
-Comment=Monitor SPD ESP32-S3: status, flash, serial
-Exec=/home/ashadebi/.local/bin/spd-monitor
-Terminal=false
-Categories=Development;Utility;
