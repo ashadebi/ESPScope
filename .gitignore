@@ -1,0 +1,10 @@
+.pio/
+.venv/
+desktop/target/
+desktop/chunks/
+desktop/spd-monitor
+design/
+*.bin
+*.elf
+__pycache__/
+.DS_Store

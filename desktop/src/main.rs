@@ -1,0 +1,867 @@
+// SPD Monitor Desktop — GUI native Linux (Rust + egui)
+// Monitor status SPD dari ESP32-S3 lewat HTTP, flash firmware via PlatformIO,
+// dan serial monitor /dev/ttyACM* — semua dari satu jendela.
+mod catalog;
+mod designer;
+use catalog::*;
+use eframe::egui;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+#[derive(Default, Clone)]
+struct Status {
+    panel: String,
+    status: String,
+    no_closed: bool,
+    nc_closed: bool,
+    uptime: String,
+    wifi: String,
+    ip: String,
+    rssi: i64,
+    ok: bool,
+    err: String,
+}
+
+enum Msg {
+    Status(Status),
+    Log(String),
+    FlashDone(bool),
+    ApList(Vec<(String, i32)>),
+    ProvDone(String),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Monitor,
+    Desain,
+    Provisioning,
+    Flash,
+    Wiring,
+}
+
+struct App {
+    tab: Tab,
+    ip: String,
+    polling: Arc<AtomicBool>,
+    status: Status,
+    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Msg>,
+    ports: Vec<String>,
+    port: String,
+    log: Vec<String>,
+    serial_on: Arc<AtomicBool>,
+    flashing: bool,
+    project_dir: String,
+    env: String,
+    board_idx: usize,
+    chosen: Vec<usize>,       // index ke COMPONENTS, boleh dobel
+    power_idx: usize,
+    want_web: bool,
+    want_ota: bool,
+    want_lcd_layout: bool,
+    ssid: String,
+    wifi_pass: String,
+    ap_list: Vec<(String, i32)>,
+    prov_status: String,
+    export_status: String,
+}
+
+impl App {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ashadebi".into());
+        let mut app = App {
+            tab: Tab::Monitor,
+            ip: "192.168.4.1".into(),
+            polling: Arc::new(AtomicBool::new(false)),
+            status: Status::default(),
+            rx,
+            tx,
+            ports: Vec::new(),
+            port: String::new(),
+            log: vec!["SPD Monitor siap. Colok ESP32-S3 ke USB, lalu cek tab Flash & Serial.".into()],
+            serial_on: Arc::new(AtomicBool::new(false)),
+            flashing: false,
+            project_dir: format!("{home}/spd-monitor-esp32"),
+            env: "esp32-s3-n8r2".into(),
+            board_idx: 0,
+            chosen: vec![0], // modul PC817 2ch bawaan
+            power_idx: 0,
+            want_web: true,
+            want_ota: true,
+            want_lcd_layout: false,
+            ssid: String::new(),
+            wifi_pass: String::new(),
+            ap_list: Vec::new(),
+            prov_status: String::new(),
+            export_status: String::new(),
+        };
+        app.refresh_ports();
+        app
+    }
+
+    fn refresh_ports(&mut self) {
+        self.ports.clear();
+        if let Ok(rd) = std::fs::read_dir("/dev") {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("ttyACM") || n.starts_with("ttyUSB") {
+                    self.ports.push(format!("/dev/{n}"));
+                }
+            }
+        }
+        self.ports.sort();
+        if self.port.is_empty() || !self.ports.contains(&self.port) {
+            self.port = self.ports.first().cloned().unwrap_or_default();
+        }
+    }
+
+    fn push_log(&mut self, s: String) {
+        self.log.push(s);
+        if self.log.len() > 600 {
+            self.log.drain(0..100);
+        }
+    }
+
+    fn start_polling(&mut self) {
+        if self.polling.load(Ordering::Relaxed) {
+            self.polling.store(false, Ordering::Relaxed);
+            return;
+        }
+        self.polling.store(true, Ordering::Relaxed);
+        let flag = self.polling.clone();
+        let tx = self.tx.clone();
+        let ip = self.ip.clone();
+        std::thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                let st = fetch_status(&ip);
+                if tx.send(Msg::Status(st)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
+
+    fn toggle_serial(&mut self) {
+        if self.serial_on.load(Ordering::Relaxed) {
+            self.serial_on.store(false, Ordering::Relaxed);
+            self.push_log("serial monitor berhenti".into());
+            return;
+        }
+        if self.port.is_empty() {
+            self.push_log("tidak ada port serial — ESP32 belum tercolok?".into());
+            return;
+        }
+        self.serial_on.store(true, Ordering::Relaxed);
+        let flag = self.serial_on.clone();
+        let tx = self.tx.clone();
+        let port = self.port.clone();
+        std::thread::spawn(move || {
+            let opened = serialport::new(&port, 115200)
+                .timeout(Duration::from_millis(500))
+                .open();
+            match opened {
+                Ok(mut p) => {
+                    let _ = tx.send(Msg::Log(format!("serial {port} @115200 terbuka")));
+                    let mut buf = [0u8; 512];
+                    let mut line = String::new();
+                    while flag.load(Ordering::Relaxed) {
+                        match p.read(&mut buf) {
+                            Ok(n) if n > 0 => {
+                                line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                while let Some(i) = line.find('\n') {
+                                    let l: String = line.drain(..=i).collect();
+                                    let _ = tx.send(Msg::Log(l.trim_end().to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Log(format!(
+                        "gagal buka {port}: {e} — cek grup dialout: sudo usermod -aG dialout $USER lalu login ulang"
+                    )));
+                    flag.store(false, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    fn serial_cmd(&mut self, cmd: String, wait_secs: u64) {
+        if self.port.is_empty() {
+            self.prov_status = "Port USB belum terdeteksi — colok ESP32 dulu, klik Refresh.".into();
+            return;
+        }
+        let tx = self.tx.clone();
+        let port = self.port.clone();
+        self.prov_status = format!("mengirim ke {port} …");
+        std::thread::spawn(move || {
+            let opened = serialport::new(&port, 115200)
+                .timeout(Duration::from_millis(400))
+                .open();
+            match opened {
+                Ok(mut p) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = p.write_all(format!("{cmd}\n").as_bytes());
+                    let _ = p.flush();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+                    let mut buf = [0u8; 1024];
+                    let mut acc = String::new();
+                    let mut aps: Vec<(String, i32)> = Vec::new();
+                    while std::time::Instant::now() < deadline {
+                        match p.read(&mut buf) {
+                            Ok(n) if n > 0 => {
+                                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                while let Some(i) = acc.find('\n') {
+                                    let line: String = acc.drain(..=i).collect();
+                                    let line = line.trim().to_string();
+                                    if line.is_empty() { continue; }
+                                    if let Some(rest) = line.strip_prefix("AP\t") {
+                                        let f: Vec<&str> = rest.split('\t').collect();
+                                        if f.len() >= 2 {
+                                            aps.push((f[0].to_string(), f[1].parse().unwrap_or(0)));
+                                        }
+                                    } else {
+                                        let _ = tx.send(Msg::Log(format!("[USB] {line}")));
+                                        let _ = tx.send(Msg::ProvDone(line));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !aps.is_empty() {
+                        aps.sort_by(|a, b| b.1.cmp(&a.1));
+                        let _ = tx.send(Msg::ApList(aps));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::ProvDone(format!(
+                        "gagal buka {port}: {e} — cek grup dialout / serial monitor masih jalan?"
+                    )));
+                }
+            }
+        });
+    }
+
+    fn run_pio(&mut self, upload: bool) {
+        if self.flashing {
+            return;
+        }
+        self.flashing = true;
+        let tx = self.tx.clone();
+        let dir = self.project_dir.clone();
+        let port = self.port.clone();
+        let env = self.env.clone();
+        std::thread::spawn(move || {
+            let mut cmd = format!("cd '{dir}' && .venv/bin/pio run -e {env}");
+            if upload {
+                cmd.push_str(" -t upload");
+                if !port.is_empty() {
+                    cmd.push_str(&format!(" --upload-port '{port}'"));
+                }
+            }
+            let _ = tx.send(Msg::Log(format!("$ {cmd}")));
+            let child = Command::new("bash")
+                .arg("-lc")
+                .arg(&cmd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match child {
+                Ok(mut c) => {
+                    let mut handles = Vec::new();
+                    if let Some(out) = c.stdout.take() {
+                        let t = tx.clone();
+                        handles.push(std::thread::spawn(move || {
+                            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                                let _ = t.send(Msg::Log(l));
+                            }
+                        }));
+                    }
+                    if let Some(err) = c.stderr.take() {
+                        let t = tx.clone();
+                        handles.push(std::thread::spawn(move || {
+                            for l in BufReader::new(err).lines().map_while(Result::ok) {
+                                let _ = t.send(Msg::Log(l));
+                            }
+                        }));
+                    }
+                    let ok = c.wait().map(|s| s.success()).unwrap_or(false);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    let _ = tx.send(Msg::FlashDone(ok));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Log(format!("gagal menjalankan pio: {e}")));
+                    let _ = tx.send(Msg::FlashDone(false));
+                }
+            }
+        });
+    }
+}
+
+fn json_str(j: &str, key: &str) -> String {
+    let pat = format!("\"{key}\":\"");
+    if let Some(i) = j.find(&pat) {
+        let rest = &j[i + pat.len()..];
+        if let Some(e) = rest.find('"') {
+            return rest[..e].to_string();
+        }
+    }
+    String::new()
+}
+
+fn json_bool(j: &str, key: &str) -> bool {
+    j.contains(&format!("\"{key}\":true"))
+}
+
+fn json_num(j: &str, key: &str) -> i64 {
+    let pat = format!("\"{key}\":");
+    if let Some(i) = j.find(&pat) {
+        let rest: String = j[i + pat.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        return rest.parse().unwrap_or(0);
+    }
+    0
+}
+
+fn fetch_status(ip: &str) -> Status {
+    let mut st = Status::default();
+    let addr = format!("{ip}:80");
+    let sock: std::net::SocketAddr = match addr.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            // coba resolusi hostname
+            match std::net::ToSocketAddrs::to_socket_addrs(&addr.as_str())
+                .ok()
+                .and_then(|mut i| i.next())
+            {
+                Some(a) => a,
+                None => {
+                    st.err = format!("alamat tidak valid: {ip}");
+                    return st;
+                }
+            }
+        }
+    };
+    match TcpStream::connect_timeout(&sock, Duration::from_secs(3)) {
+        Ok(mut s) => {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let req = format!(
+                "GET /api/status HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n"
+            );
+            if s.write_all(req.as_bytes()).is_err() {
+                st.err = "gagal kirim request".into();
+                return st;
+            }
+            let mut body = String::new();
+            let _ = s.read_to_string(&mut body);
+            let json = body.split("\r\n\r\n").nth(1).unwrap_or("");
+            if json.contains("\"status\"") {
+                st.panel = json_str(json, "panel");
+                st.status = json_str(json, "status");
+                st.no_closed = json_bool(json, "no_closed");
+                st.nc_closed = json_bool(json, "nc_closed");
+                st.uptime = json_str(json, "uptime");
+                st.wifi = json_str(json, "wifi");
+                st.ip = json_str(json, "ip");
+                st.rssi = json_num(json, "rssi");
+                st.ok = true;
+            } else {
+                st.err = "respon bukan SPD Monitor (cek IP / firmware)".into();
+            }
+        }
+        Err(e) => st.err = format!("tidak terhubung ke {ip}: {e}"),
+    }
+    st
+}
+
+fn status_color(s: &str) -> egui::Color32 {
+    match s {
+        "SEHAT" => egui::Color32::from_rgb(74, 222, 128),
+        "RUSAK" => egui::Color32::from_rgb(248, 113, 113),
+        "PUTUS" => egui::Color32::from_rgb(251, 191, 36),
+        _ => egui::Color32::from_rgb(244, 114, 182),
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Status(s) => self.status = s,
+                Msg::Log(l) => self.push_log(l),
+                Msg::ApList(aps) => {
+                    self.prov_status = format!("{} jaringan WiFi ketemu, pilih SSID di bawah.", aps.len());
+                    self.ap_list = aps;
+                }
+                Msg::ProvDone(line) => {
+                    self.prov_status = line;
+                }
+                Msg::FlashDone(ok) => {
+                    self.flashing = false;
+                    self.push_log(if ok {
+                        "=== selesai: SUKSES ===".into()
+                    } else {
+                        "=== selesai: GAGAL (lihat log di atas) ===".into()
+                    });
+                    self.refresh_ports();
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(300));
+
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("SPD Monitor");
+                ui.separator();
+                ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
+                ui.selectable_value(&mut self.tab, Tab::Desain, "Desain Otomatis");
+                ui.selectable_value(&mut self.tab, Tab::Provisioning, "Provisioning WiFi");
+                ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
+                ui.selectable_value(&mut self.tab, Tab::Wiring, "Wiring");
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Monitor => {
+                ui.horizontal(|ui| {
+                    ui.label("IP ESP32:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    let label = if self.polling.load(Ordering::Relaxed) {
+                        "Berhenti"
+                    } else {
+                        "Pantau"
+                    };
+                    if ui.button(label).clicked() {
+                        self.start_polling();
+                    }
+                    ui.label("(AP bawaan: 192.168.4.1)");
+                });
+                ui.add_space(12.0);
+                if self.status.ok {
+                    let s = &self.status;
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(&s.panel).size(16.0).weak());
+                        ui.label(
+                            egui::RichText::new(&s.status)
+                                .size(56.0)
+                                .strong()
+                                .color(status_color(&s.status)),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("st").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        ui.label("Kontak NO (GPIO18)");
+                        ui.strong(if s.no_closed { "TERTUTUP" } else { "terbuka" });
+                        ui.end_row();
+                        ui.label("Kontak NC (GPIO17)");
+                        ui.strong(if s.nc_closed { "TERTUTUP" } else { "terbuka" });
+                        ui.end_row();
+                        ui.label("WiFi / IP");
+                        ui.strong(format!("{} / {} ({} dBm)", s.wifi, s.ip, s.rssi));
+                        ui.end_row();
+                        ui.label("Uptime");
+                        ui.strong(&s.uptime);
+                        ui.end_row();
+                    });
+                } else if !self.status.err.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(251, 191, 36), &self.status.err);
+                    ui.label("Pastikan ESP32 sudah ter-flash dan laptop tersambung ke AP SPD-Monitor atau WiFi yang sama.");
+                } else {
+                    ui.label("Klik Pantau untuk mulai membaca status dari ESP32.");
+                }
+            }
+            Tab::Desain => {
+                let board = &BOARDS[self.board_idx];
+                ui.horizontal(|ui| {
+                    ui.label("Board ESP32:");
+                    egui::ComboBox::from_id_salt("board")
+                        .width(300.0)
+                        .selected_text(board.name)
+                        .show_ui(ui, |ui| {
+                            for (i, b) in BOARDS.iter().enumerate() {
+                                ui.selectable_value(&mut self.board_idx, i, b.name);
+                            }
+                        });
+                    ui.label(format!(
+                        "flash {}MB · PSRAM {}MB · {}",
+                        board.flash_mb, board.psram_mb, board.wifi
+                    ));
+                });
+                ui.weak(board.note);
+                ui.weak(format!("Pin cadangan: {}", board.reserved));
+                ui.separator();
+
+                ui.columns(2, |cols| {
+                    // kiri: katalog komponen
+                    cols[0].heading("Tambah komponen");
+                    egui::ScrollArea::vertical()
+                        .id_salt("catalog")
+                        .max_height(300.0)
+                        .show(&mut cols[0], |ui| {
+                            let mut last_cat = "";
+                            for (i, c) in COMPONENTS.iter().enumerate() {
+                                if c.category != last_cat {
+                                    last_cat = c.category;
+                                    ui.add_space(6.0);
+                                    ui.strong(last_cat);
+                                }
+                                if ui.button(format!("+ {}", c.name)).clicked() {
+                                    self.chosen.push(i);
+                                }
+                            }
+                        });
+                    // kanan: terpilih + power + opsi
+                    cols[1].heading("Desain terpilih");
+                    let mut remove: Option<usize> = None;
+                    for (pos, &ci) in self.chosen.iter().enumerate() {
+                        cols[1].horizontal(|ui| {
+                            ui.label(COMPONENTS[ci].name);
+                            if ui.small_button("✕").clicked() {
+                                remove = Some(pos);
+                            }
+                        });
+                    }
+                    if let Some(pos) = remove {
+                        self.chosen.remove(pos);
+                    }
+                    cols[1].add_space(6.0);
+                    cols[1].horizontal(|ui| {
+                        ui.label("Modul power:");
+                        egui::ComboBox::from_id_salt("power")
+                            .width(260.0)
+                            .selected_text(POWER[self.power_idx].name)
+                            .show_ui(ui, |ui| {
+                                for (i, pw) in POWER.iter().enumerate() {
+                                    ui.selectable_value(&mut self.power_idx, i, pw.name);
+                                }
+                            });
+                    });
+                    cols[1].checkbox(&mut self.want_web, "Webserver dashboard + config");
+                    cols[1].checkbox(&mut self.want_ota, "Update OTA lewat web");
+                    cols[1].checkbox(&mut self.want_lcd_layout, "Layout PanelForge di LCD");
+                });
+                ui.separator();
+
+                // hasil auto-assign + wiring + diagram
+                let chosen_comps: Vec<Component> =
+                    self.chosen.iter().map(|&i| COMPONENTS[i].clone()).collect();
+                let design = designer::assign(board, &chosen_comps);
+                let power = &POWER[self.power_idx];
+                let advice = designer::webserver_advice(
+                    board,
+                    self.want_web,
+                    self.want_ota,
+                    self.want_lcd_layout,
+                );
+                ui.horizontal(|ui| {
+                    ui.strong(format!(
+                        "Estimasi arus total ~{}mA · power {} maks ~{}mA",
+                        design.total_ma, power.name, power.max_ma
+                    ));
+                    if design.total_ma > power.max_ma {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(248, 113, 113),
+                            "⚠️ power kurang, naikkan modul / pisah rel",
+                        );
+                    }
+                });
+                for w in &design.warnings {
+                    ui.colored_label(egui::Color32::from_rgb(251, 191, 36), format!("⚠️ {w}"));
+                }
+                for a in &advice {
+                    ui.weak(a);
+                }
+
+                // diagram wiring sederhana: board di tengah, komponen kiri/kanan
+                let rows = design.assigned.len().max(1);
+                let h = (rows as f32 * 54.0 + 30.0).clamp(140.0, 420.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let board_rect = egui::Rect::from_center_size(
+                    rect.center(),
+                    egui::vec2(170.0, 90.0),
+                );
+                painter.rect_filled(board_rect, 8.0, egui::Color32::from_rgb(30, 58, 95));
+                painter.text(
+                    board_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}\n{}MB/{}MB", board.chip, board.flash_mb, board.psram_mb),
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::WHITE,
+                );
+                for (i, a) in design.assigned.iter().enumerate() {
+                    let left = i % 2 == 0;
+                    let row = i / 2;
+                    let y = rect.top() + 34.0 + row as f32 * 54.0;
+                    let cx = if left { rect.left() + 130.0 } else { rect.right() - 130.0 };
+                    let crect = egui::Rect::from_center_size(
+                        egui::pos2(cx, y),
+                        egui::vec2(230.0, 46.0),
+                    );
+                    painter.rect_filled(crect, 6.0, egui::Color32::from_rgb(51, 65, 85));
+                    let pins_txt = a
+                        .pins
+                        .iter()
+                        .map(|(n, g)| format!("{n}→{g}"))
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    painter.text(
+                        crect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}\n{}", a.comp.name, pins_txt),
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::WHITE,
+                    );
+                    let from = if left { crect.right_center() } else { crect.left_center() };
+                    let to = if left { board_rect.left_center() } else { board_rect.right_center() };
+                    painter.line_segment(
+                        [from, to],
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(56, 189, 248)),
+                    );
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("wiring")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for a in &design.assigned {
+                            ui.strong(a.comp.name);
+                            for (pin, gpio) in &a.pins {
+                                ui.monospace(format!("  {pin}  ->  {gpio}   (power {})", a.comp.vcc));
+                            }
+                            ui.weak(a.comp.note);
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    if ui.button("💾 Ekspor wiring.md + sketch .ino + design.json").clicked() {
+                        let dir = format!("{}/design", self.project_dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let md = designer::wiring_markdown(board, &design, power, &advice);
+                        let ino = designer::sketch(board, &design, self.want_web, &self.ssid);
+                        let json = format!(
+                            "{{\"board\":\"{}\",\"power\":\"{}\",\"components\":[{}],\"webserver\":{},\"ota\":{},\"lcd_layout\":{}}}",
+                            board.id,
+                            power.id,
+                            chosen_comps.iter().map(|c| format!("\"{}\"", c.id)).collect::<Vec<_>>().join(","),
+                            self.want_web, self.want_ota, self.want_lcd_layout
+                        );
+                        let r1 = std::fs::write(format!("{dir}/wiring.md"), md);
+                        let r2 = std::fs::write(format!("{dir}/designer.ino"), ino);
+                        let r3 = std::fs::write(format!("{dir}/design.json"), json);
+                        self.export_status = if r1.is_ok() && r2.is_ok() && r3.is_ok() {
+                            format!("tersimpan di {dir}/ (wiring.md, designer.ino, design.json)")
+                        } else {
+                            "gagal menulis file ekspor".into()
+                        };
+                    }
+                    ui.weak(&self.export_status);
+                });
+            }
+            Tab::Provisioning => {
+                ui.heading("Provisioning WiFi via USB");
+                ui.label("Urutan: colok ESP32 ke USB → Deteksi → Scan WiFi → pilih SSID + isi password → Kirim. Tersimpan di NVS board, langsung konek tanpa AP.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Port USB:");
+                    egui::ComboBox::from_id_salt("provport")
+                        .selected_text(if self.port.is_empty() { "(tidak ada)" } else { &self.port })
+                        .show_ui(ui, |ui| {
+                            for p in self.ports.clone() {
+                                ui.selectable_value(&mut self.port, p.clone(), p);
+                            }
+                        });
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_ports();
+                    }
+                    if ui.button("1) Deteksi board (PING)").clicked() {
+                        self.serial_cmd("PING".into(), 3);
+                    }
+                    if ui.button("2) Scan WiFi dari ESP32").clicked() {
+                        self.serial_cmd("SCAN".into(), 8);
+                    }
+                });
+                ui.add_space(8.0);
+                if !self.ap_list.is_empty() {
+                    ui.label("Jaringan ketemu (klik untuk pilih):");
+                    egui::ScrollArea::vertical()
+                        .id_salt("aplist")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for (ssid, rssi) in self.ap_list.clone() {
+                                if ui
+                                    .selectable_label(self.ssid == ssid, format!("{ssid}   ({rssi} dBm)"))
+                                    .clicked()
+                                {
+                                    self.ssid = ssid;
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("SSID:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ssid).desired_width(240.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Password:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wifi_pass)
+                            .password(true)
+                            .desired_width(240.0),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.ssid.is_empty(), egui::Button::new("3) Kirim SSID+password via USB"))
+                        .clicked()
+                    {
+                        let cmd = format!("WIFI\t{}\t{}", self.ssid, self.wifi_pass);
+                        self.serial_cmd(cmd, 20);
+                    }
+                    if ui.button("Cek status").clicked() {
+                        self.serial_cmd("STATUS".into(), 3);
+                    }
+                });
+                if !self.prov_status.is_empty() {
+                    ui.add_space(8.0);
+                    ui.monospace(&self.prov_status);
+                }
+                ui.add_space(8.0);
+                ui.weak("Catatan: serial monitor di tab Flash harus berhenti dulu (port dipakai satu program). Firmware harus yang sudah ada protokol provisioning (firmware SPD / sketch hasil Designer).");
+            }
+            Tab::Flash => {
+                ui.horizontal(|ui| {
+                    ui.label("Port:");
+                    egui::ComboBox::from_id_salt("port")
+                        .selected_text(if self.port.is_empty() { "(tidak ada)" } else { &self.port })
+                        .show_ui(ui, |ui| {
+                            for p in self.ports.clone() {
+                                ui.selectable_value(&mut self.port, p.clone(), p);
+                            }
+                        });
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_ports();
+                        self.push_log(format!("port terdeteksi: {:?}", self.ports));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Folder proyek:");
+                    ui.add(egui::TextEdit::singleline(&mut self.project_dir).desired_width(320.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Firmware:");
+                    egui::ComboBox::from_id_salt("env")
+                        .selected_text(match self.env.as_str() {
+                            "esp32-s3-n8r2-lcd-ili9341" => "LCD ILI9341 + PanelForge",
+                            "esp32-s3-n8r2-lcd-st7789" => "LCD ST7789 + PanelForge",
+                            _ => "Tanpa LCD",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.env, "esp32-s3-n8r2".into(), "Tanpa LCD");
+                            ui.selectable_value(&mut self.env, "esp32-s3-n8r2-lcd-ili9341".into(), "LCD ILI9341 + PanelForge");
+                            ui.selectable_value(&mut self.env, "esp32-s3-n8r2-lcd-st7789".into(), "LCD ST7789 + PanelForge");
+                        });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.flashing, egui::Button::new("Build saja"))
+                        .clicked()
+                    {
+                        self.run_pio(false);
+                    }
+                    if ui
+                        .add_enabled(!self.flashing, egui::Button::new("⚡ Flash ke ESP32"))
+                        .clicked()
+                    {
+                        self.run_pio(true);
+                    }
+                    let sl = if self.serial_on.load(Ordering::Relaxed) {
+                        "Stop serial"
+                    } else {
+                        "Serial monitor"
+                    };
+                    if ui.button(sl).clicked() {
+                        self.toggle_serial();
+                    }
+                    if self.flashing {
+                        ui.spinner();
+                        ui.label("lagi jalan…");
+                    }
+                });
+                ui.label("Kalau flash gagal masuk download mode: tahan BOOT, tekan-lepas RST/EN, lepas BOOT, flash lagi.");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for l in &self.log {
+                            ui.monospace(l);
+                        }
+                    });
+            }
+            Tab::Wiring => {
+                ui.heading("Wiring modul PC817 2 channel");
+                ui.add_space(6.0);
+                ui.monospace(
+                    "Sisi ESP32 (output modul):\n\
+                     \x20 VCC  -> 3V3\n\
+                     \x20 GND  -> GND\n\
+                     \x20 OUT1 -> GPIO18  (kontak NO)\n\
+                     \x20 OUT2 -> GPIO17  (kontak NC; GPIO19/20 = USB S3)\n\n\
+                     Sisi lapangan (input modul) — cabut 2 jumper kuning dulu:\n\
+                     \x20 +5V supply terpisah -> COM SPD\n\
+                     \x20 NO SPD -> IN1\n\
+                     \x20 NC SPD -> IN2\n\
+                     \x20 G1 + G2 -> minus supply 5V (GND_iso)\n\n\
+                     GND_iso JANGAN digabung ke GND ESP32.\n\
+                     Jangan masukkan 230V ke ESP32/modul — yang dimonitor\n\
+                     cuma kontak kering COM/NO/NC.\n\n\
+                     LCD SPI 320x240 (opsional, env LCD):
+\
+                     \x20 MOSI 11, SCLK 12, MISO 13, CS 10, DC 14, RST 21, BL 48
+\
+                     \x20 Touch CST816 I2C: SDA 8, SCL 9
+\
+                     \x20 Layout PanelForge: POST /layout ke IP ESP32
+
+\
+                     Arti status:\n\
+                     \x20 SEHAT        NO terbuka,  NC tertutup\n\
+                     \x20 RUSAK        NO tertutup, NC terbuka (cartridge merah)\n\
+                     \x20 PUTUS        dua-duanya terbuka (kabel/supply mati)\n\
+                     \x20 ERROR_WIRING dua-duanya tertutup (cek wiring)",
+                );
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([760.0, 560.0])
+            .with_title("SPD Monitor — ESP32-S3"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "spd-monitor",
+        options,
+        Box::new(|_cc| Ok(Box::new(App::new()))),
+    )
+}
