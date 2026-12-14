@@ -431,6 +431,7 @@ fn asset_for(comp_id: &str) -> &'static str {
         "rain" => "rain",
         "acs712" => "acs712",
         "mosfet" => "buck",
+        "dfplayer" => "dfplayer",
         _ => "bme280",
     }
 }
@@ -619,6 +620,10 @@ impl eframe::App for App {
                 download_mode_note(ui);
             }
             Tab::Desain => {
+              egui::ScrollArea::vertical()
+                .id_salt("desain-page")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 let board = &BOARDS[self.board_idx];
                 ui.horizontal(|ui| {
                     ui.label("Board ESP32:");
@@ -637,6 +642,9 @@ impl eframe::App for App {
                 });
                 ui.weak(board.note);
                 ui.weak(format!("Pin cadangan: {}", board.reserved));
+                ui.weak(format!("Urutan pin kiri (atas→bawah): {}", board.pins_left.join(" · ")));
+                ui.weak(format!("Urutan pin kanan (atas→bawah): {}", board.pins_right.join(" · ")));
+                ui.weak("Selalu cocokkan dengan tulisan (silkscreen) di board fisik sebelum colok.");
                 ui.separator();
 
                 ui.columns(2, |cols| {
@@ -767,9 +775,34 @@ impl eframe::App for App {
                         egui::Color32::from_rgb(65, 65, 65),
                     ];
                     let mut color_i = 0usize;
-                    // titik pin di tepi board, diurutkan per sisi
-                    let mut left_pin_y = board_rect.top() + 24.0;
-                    let mut right_pin_y = board_rect.top() + 24.0;
+                    // label urutan pin fisik di kedua tepi board
+                    let pin_y = |idx: usize, total: usize| -> f32 {
+                        board_rect.top() + 14.0
+                            + (board_rect.height() - 28.0) * (idx as f32)
+                                / ((total.max(2) - 1) as f32)
+                    };
+                    for (i, label) in board.pins_left.iter().enumerate() {
+                        painter.text(
+                            egui::pos2(board_rect.left() + 3.0, pin_y(i, board.pins_left.len())),
+                            egui::Align2::LEFT_CENTER,
+                            *label,
+                            egui::FontId::proportional(9.0),
+                            egui::Color32::from_rgb(15, 23, 42),
+                        );
+                    }
+                    for (i, label) in board.pins_right.iter().enumerate() {
+                        painter.text(
+                            egui::pos2(board_rect.right() - 3.0, pin_y(i, board.pins_right.len())),
+                            egui::Align2::RIGHT_CENTER,
+                            *label,
+                            egui::FontId::proportional(9.0),
+                            egui::Color32::from_rgb(15, 23, 42),
+                        );
+                    }
+                    // posisi pin board sesuai urutan fisik; fallback berurutan
+                    let mut used_left: Vec<usize> = Vec::new();
+                    let mut used_right: Vec<usize> = Vec::new();
+                    let mut fallback_y = board_rect.top() + 24.0;
 
                     for (i, a) in design.assigned.iter().enumerate() {
                         let left = i % 2 == 0;
@@ -809,6 +842,13 @@ impl eframe::App for App {
                             egui::FontId::proportional(11.5),
                             egui::Color32::from_rgb(15, 23, 42),
                         );
+                        painter.text(
+                            egui::pos2(cx, crect.bottom() + 24.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("Pin: {}", a.comp.pin_order),
+                            egui::FontId::proportional(9.5),
+                            egui::Color32::from_rgb(71, 85, 105),
+                        );
 
                         // garis per pin: komponen -> pin board, plus VCC/GND
                         let mut wires: Vec<(String, String)> = a.pins.clone();
@@ -831,28 +871,82 @@ impl eframe::App for App {
                             } else {
                                 egui::pos2(crect.left(), from_y)
                             };
-                            let (to, label_pos, align) = if left {
-                                let y = left_pin_y;
-                                left_pin_y += 17.0;
-                                if left_pin_y > board_rect.bottom() - 12.0 {
-                                    left_pin_y = board_rect.top() + 24.0;
+                            // cari posisi pin fisik di board (GPIO4 -> label "4")
+                            let want = gpio.trim_start_matches("GPIO");
+                            let find_pin = |pins: &[&str], used: &[usize]| -> Option<usize> {
+                                pins.iter()
+                                    .enumerate()
+                                    .find(|(i, l)| **l == want && !used.contains(i))
+                                    .map(|(i, _)| i)
+                                    .or_else(|| {
+                                        pins.iter().position(|l| *l == want)
+                                    })
+                            };
+                            let (to, label_pos, align) = {
+                                let primary = if left {
+                                    find_pin(board.pins_left, &used_left)
+                                        .map(|i| (true, i))
+                                } else {
+                                    find_pin(board.pins_right, &used_right)
+                                        .map(|i| (false, i))
+                                };
+                                let found = primary.or_else(|| {
+                                    if left {
+                                        find_pin(board.pins_right, &used_right)
+                                            .map(|i| (false, i))
+                                    } else {
+                                        find_pin(board.pins_left, &used_left)
+                                            .map(|i| (true, i))
+                                    }
+                                });
+                                match found {
+                                    Some((is_left, idx)) => {
+                                        if is_left {
+                                            used_left.push(idx);
+                                        } else {
+                                            used_right.push(idx);
+                                        }
+                                        let total = if is_left {
+                                            board.pins_left.len()
+                                        } else {
+                                            board.pins_right.len()
+                                        };
+                                        let y = pin_y(idx, total);
+                                        if is_left {
+                                            (
+                                                egui::pos2(board_rect.left(), y),
+                                                egui::pos2(board_rect.left() - 4.0, y),
+                                                egui::Align2::RIGHT_CENTER,
+                                            )
+                                        } else {
+                                            (
+                                                egui::pos2(board_rect.right(), y),
+                                                egui::pos2(board_rect.right() + 4.0, y),
+                                                egui::Align2::LEFT_CENTER,
+                                            )
+                                        }
+                                    }
+                                    None => {
+                                        let y = fallback_y;
+                                        fallback_y += 17.0;
+                                        if fallback_y > board_rect.bottom() - 12.0 {
+                                            fallback_y = board_rect.top() + 24.0;
+                                        }
+                                        if left {
+                                            (
+                                                egui::pos2(board_rect.left(), y),
+                                                egui::pos2(board_rect.left() - 4.0, y),
+                                                egui::Align2::RIGHT_CENTER,
+                                            )
+                                        } else {
+                                            (
+                                                egui::pos2(board_rect.right(), y),
+                                                egui::pos2(board_rect.right() + 4.0, y),
+                                                egui::Align2::LEFT_CENTER,
+                                            )
+                                        }
+                                    }
                                 }
-                                (
-                                    egui::pos2(board_rect.left(), y),
-                                    egui::pos2(board_rect.left() - 4.0, y),
-                                    egui::Align2::RIGHT_CENTER,
-                                )
-                            } else {
-                                let y = right_pin_y;
-                                right_pin_y += 17.0;
-                                if right_pin_y > board_rect.bottom() - 12.0 {
-                                    right_pin_y = board_rect.top() + 24.0;
-                                }
-                                (
-                                    egui::pos2(board_rect.right(), y),
-                                    egui::pos2(board_rect.right() + 4.0, y),
-                                    egui::Align2::LEFT_CENTER,
-                                )
                             };
                             // kabel melengkung (polyline bezier sederhana)
                             let mid_x = (from.x + to.x) / 2.0;
@@ -933,10 +1027,11 @@ impl eframe::App for App {
 
                 egui::ScrollArea::vertical()
                     .id_salt("wiring")
-                    .max_height(220.0)
+                    .max_height(400.0)
                     .show(ui, |ui| {
                         for a in &design.assigned {
                             ui.strong(a.comp.name);
+                            ui.weak(format!("Urutan pin modul: {}", a.comp.pin_order));
                             for (pin, gpio) in &a.pins {
                                 ui.monospace(format!("  {pin}  ->  {gpio}   (power {})", a.comp.vcc));
                             }
@@ -967,6 +1062,7 @@ impl eframe::App for App {
                         };
                     }
                     ui.weak(&self.export_status);
+                });
                 });
             }
             Tab::Provisioning => {

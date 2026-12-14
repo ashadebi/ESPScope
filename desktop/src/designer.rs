@@ -167,6 +167,11 @@ pub fn wiring_markdown(
         board.chip, board.flash_mb, board.psram_mb, board.wifi, board.reserved,
         board.i2c.0, board.i2c.1, board.spi.0, board.spi.1, board.spi.2
     );
+    s += &format!(
+        "## Urutan pin board (atas ke bawah, cocokkan silkscreen fisik)\n\n- Kiri: {}\n- Kanan: {}\n\n",
+        board.pins_left.join(" · "),
+        board.pins_right.join(" · ")
+    );
     s += "## Pengkabelan\n\n| Komponen | Pin modul | Sambung ke | Power |\n|---|---|---|---|\n";
     for a in &design.assigned {
         let name = if a.instance > 1 {
@@ -181,7 +186,7 @@ pub fn wiring_markdown(
     }
     s += "\n## Catatan per komponen\n\n";
     for a in &design.assigned {
-        s += &format!("- **{}**: {} (library: {})\n", a.comp.name, a.comp.note, a.comp.lib);
+        s += &format!("- **{}**: {} (library: {})\n  - Urutan pin modul: {}\n", a.comp.name, a.comp.note, a.comp.lib, a.comp.pin_order);
     }
     s += &format!(
         "\n## Power\n\n- Pilihan: **{}** (output {}, maks ~{}mA)\n- Estimasi kebutuhan total: **~{}mA** (termasuk ESP32+WiFi ~250mA)\n- {}\n",
