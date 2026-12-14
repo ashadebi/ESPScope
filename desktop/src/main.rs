@@ -536,7 +536,7 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("SPD Monitor");
+                ui.heading("ESPScope");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
                 ui.selectable_value(&mut self.tab, Tab::Desain, "Automatic Design");
@@ -856,22 +856,52 @@ impl eframe::App for App {
                             painter.circle_filled(from, 3.5, color);
                             painter.circle_filled(to, 4.0, color);
                             painter.circle_stroke(to, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
-                            // label pin di sisi komponen, GPIO di sisi board
-                            painter.text(
+                            // label pin: latar putih + di atas garis, tidak tertutup
+                            let font = egui::FontId::proportional(11.0);
+                            let draw_label = |painter: &egui::Painter,
+                                              pos: egui::Pos2,
+                                              align: egui::Align2,
+                                              text: &str,
+                                              color: egui::Color32| {
+                                let galley = painter.layout_no_wrap(
+                                    text.to_string(),
+                                    font.clone(),
+                                    color,
+                                );
+                                let size = galley.size();
+                                let min = match align {
+                                    egui::Align2::LEFT_CENTER => {
+                                        egui::pos2(pos.x, pos.y - size.y / 2.0)
+                                    }
+                                    egui::Align2::RIGHT_CENTER => {
+                                        egui::pos2(pos.x - size.x, pos.y - size.y / 2.0)
+                                    }
+                                    _ => egui::pos2(pos.x - size.x / 2.0, pos.y - size.y / 2.0),
+                                };
+                                let bg = egui::Rect::from_min_size(min, size)
+                                    .expand2(egui::vec2(3.0, 1.5));
+                                painter.rect_filled(
+                                    bg,
+                                    3.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                );
+                                painter.galley(min, galley, color);
+                            };
+                            draw_label(
+                                &painter,
                                 egui::pos2(
-                                    if left { from.x + 5.0 } else { from.x - 5.0 },
-                                    from.y - 7.0,
+                                    if left { from.x + 6.0 } else { from.x - 6.0 },
+                                    from.y - 9.0,
                                 ),
                                 if left { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
                                 pin,
-                                egui::FontId::proportional(10.5),
                                 color,
                             );
-                            painter.text(
-                                label_pos,
+                            draw_label(
+                                &painter,
+                                egui::pos2(label_pos.x, label_pos.y - 9.0),
                                 align,
                                 gpio,
-                                egui::FontId::proportional(10.5),
                                 color,
                             );
                         }
@@ -1101,7 +1131,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([760.0, 560.0])
-            .with_title("SPD Monitor — ESP32-S3"),
+            .with_title("ESPScope — ESP32"),
         ..Default::default()
     };
     eframe::run_native(
