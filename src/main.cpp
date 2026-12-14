@@ -25,6 +25,7 @@ HTTPUpdateServer updater;
 Preferences prefs;
 
 String cfgSsid, cfgPass, cfgName, cfgWebhook;
+static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
 String state = "BOOT", prevState = "";
 bool noClosed = false, ncClosed = false;
 uint32_t stateSince = 0, bootMs = 0;
@@ -175,6 +176,9 @@ static String bindText(const String& bind) {
   if (bind == "wifi.rssi")
     return String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + " dBm";
   if (bind == "board.temp") return String(temperatureRead(), 0) + "C";
+  if (bind == "sensor.temp") return isnan(sensorTemp) ? String("--C") : String(sensorTemp, 1) + "C";
+  if (bind == "sensor.hum") return isnan(sensorHum) ? String("--%") : String(sensorHum, 0) + "%";
+  if (bind == "sensor.press") return isnan(sensorPress) ? String("--hPa") : String(sensorPress, 0) + "hPa";
   if (bind == "board.heap")
     return String((int)(100.0f * ESP.getFreeHeap() / ESP.getHeapSize())) + "%";
   if (bind == "time.hhmm") {
@@ -191,6 +195,9 @@ static float bindNum(const String& bind) {
   if (bind == "board.heap")
     return 100.0f * ESP.getFreeHeap() / ESP.getHeapSize();
   if (bind == "board.temp") return temperatureRead();
+  if (bind == "sensor.temp") return isnan(sensorTemp) ? 0 : sensorTemp;
+  if (bind == "sensor.hum") return isnan(sensorHum) ? 0 : sensorHum;
+  if (bind == "sensor.press") return isnan(sensorPress) ? 0 : sensorPress;
   if (bind == "wifi.rssi")
     return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   return 0;
@@ -335,7 +342,6 @@ static void lcdTouchPoll() {
 // HTTP:   /api/sensor?type=dht22&pin=4 | /api/mqtt (preview payload)
 static String sensorType = "";
 static int sensorPin = -1;
-static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
 static uint32_t sensorAt = 0;
 static DHT* dht = nullptr;
 static OneWire* oneWire = nullptr;

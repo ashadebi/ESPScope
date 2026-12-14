@@ -38,10 +38,29 @@ enum Msg {
 enum Tab {
     Monitor,
     Live,
+    Editor,
     Desain,
     Provisioning,
     Flash,
     Wiring,
+}
+
+#[derive(Clone)]
+struct LayoutWidget {
+    kind: String,   // text | value | clock | gauge | button
+    label: String,
+    bind: String,
+    x: f32, y: f32, w: f32, h: f32,
+}
+fn default_layout() -> Vec<LayoutWidget> {
+    vec![
+        LayoutWidget { kind:"text".into(), label:"ESPScope".into(), bind:"".into(), x:10.0, y:8.0, w:300.0, h:28.0 },
+        LayoutWidget { kind:"value".into(), label:"Status".into(), bind:"spd.status".into(), x:10.0, y:44.0, w:300.0, h:64.0 },
+        LayoutWidget { kind:"value".into(), label:"Suhu".into(), bind:"sensor.temp".into(), x:10.0, y:118.0, w:145.0, h:52.0 },
+        LayoutWidget { kind:"value".into(), label:"Kelembaban".into(), bind:"sensor.hum".into(), x:165.0, y:118.0, w:145.0, h:52.0 },
+        LayoutWidget { kind:"clock".into(), label:"".into(), bind:"time.hhmm".into(), x:10.0, y:180.0, w:145.0, h:48.0 },
+        LayoutWidget { kind:"value".into(), label:"IP".into(), bind:"wifi.ip".into(), x:165.0, y:180.0, w:145.0, h:48.0 },
+    ]
 }
 
 struct App {
@@ -82,6 +101,10 @@ struct App {
     mqtt_broker: String,
     mqtt_port: String,
     mqtt_topic: String,
+    layout_widgets: Vec<LayoutWidget>,
+    layout_sel: Option<usize>,
+    layout_theme: String,
+    layout_status: String,
 }
 
 impl App {
@@ -126,6 +149,10 @@ impl App {
             mqtt_broker: "broker.hivemq.com".into(),
             mqtt_port: "1883".into(),
             mqtt_topic: "espscope/telemetry".into(),
+            layout_widgets: default_layout(),
+            layout_sel: None,
+            layout_theme: "dark".into(),
+            layout_status: String::new(),
         };
         app.refresh_ports();
         app
@@ -621,6 +648,7 @@ impl eframe::App for App {
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
                 ui.selectable_value(&mut self.tab, Tab::Live, "Live Control");
+                ui.selectable_value(&mut self.tab, Tab::Editor, "Layout Editor");
                 ui.selectable_value(&mut self.tab, Tab::Desain, "Automatic Design");
                 ui.selectable_value(&mut self.tab, Tab::Provisioning, "WiFi Provisioning");
                 ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
@@ -898,6 +926,224 @@ impl eframe::App for App {
                 ui.weak("Preview asli dari board tampil di log hasil (MQTTPREVIEW ...). Publish butuh WiFi board sudah konek ke internet/LAN broker.");
                 ui.add_space(8.0);
                 ui.weak("Contoh: LED/resistor di GPIO4 -> OUTPUT -> ON/OFF. Button ke GND -> INPUT_PULLUP -> Baca digital (ditekan=0). Potensio di pin ADC1 -> Baca analog.");
+                });
+            }
+            Tab::Editor => {
+              egui::ScrollArea::vertical().id_salt("editor-page").auto_shrink([false,false]).show(ui, |ui| {
+                ui.heading("Layout Editor ala MicroGUI — LCD 320×240");
+                ui.label("Tambah widget, geser (drag) di kanvas, atur label/binding/ukuran, lalu kirim ke board. Firmware LCD menerima POST /layout dan menyimpannya.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Tambah widget:");
+                    for (kind, label, bind) in [
+                        ("text", "Teks", ""),
+                        ("value", "Nilai", "sensor.temp"),
+                        ("clock", "Jam", "time.hhmm"),
+                        ("gauge", "Gauge", "sensor.hum"),
+                        ("button", "Tombol", ""),
+                    ] {
+                        if ui.button(format!("+ {label}")).clicked() {
+                            self.layout_widgets.push(LayoutWidget {
+                                kind: kind.into(),
+                                label: label.into(),
+                                bind: bind.into(),
+                                x: 20.0, y: 20.0, w: 140.0, h: 52.0,
+                            });
+                            self.layout_sel = Some(self.layout_widgets.len() - 1);
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Tema:");
+                    ui.selectable_value(&mut self.layout_theme, "dark".into(), "Dark");
+                    ui.selectable_value(&mut self.layout_theme, "light".into(), "Light");
+                    if ui.button("Template bawaan").clicked() {
+                        self.layout_widgets = default_layout();
+                        self.layout_sel = None;
+                    }
+                });
+                ui.add_space(8.0);
+                // kanvas 320x240 skala 1.7
+                let scale = 1.7f32;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(320.0 * scale, 240.0 * scale),
+                    egui::Sense::click_and_drag(),
+                );
+                let painter = ui.painter_at(rect);
+                let dark = self.layout_theme == "dark";
+                let bg = if dark { egui::Color32::from_rgb(16, 23, 42) } else { egui::Color32::WHITE };
+                let panel = if dark { egui::Color32::from_rgb(33, 41, 54) } else { egui::Color32::from_rgb(222, 235, 251) };
+                let fg = if dark { egui::Color32::WHITE } else { egui::Color32::BLACK };
+                painter.rect_filled(rect, 10.0, bg);
+                painter.rect_stroke(rect, 10.0, egui::Stroke::new(3.0, egui::Color32::from_rgb(71, 85, 105)));
+                // drag widget terpilih / klik untuk memilih
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let lx = (pos.x - rect.left()) / scale;
+                    let ly = (pos.y - rect.top()) / scale;
+                    if resp.clicked() {
+                        self.layout_sel = self.layout_widgets.iter().rposition(|w| {
+                            lx >= w.x && lx <= w.x + w.w && ly >= w.y && ly <= w.y + w.h
+                        });
+                    }
+                    if resp.dragged() {
+                        if let Some(i) = self.layout_sel {
+                            let d = resp.drag_delta() / scale;
+                            let w = &mut self.layout_widgets[i];
+                            w.x = (w.x + d.x).clamp(0.0, 320.0 - w.w);
+                            w.y = (w.y + d.y).clamp(0.0, 240.0 - w.h);
+                        }
+                    }
+                }
+                for (i, w) in self.layout_widgets.iter().enumerate() {
+                    let wr = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + w.x * scale, rect.top() + w.y * scale),
+                        egui::vec2(w.w * scale, w.h * scale),
+                    );
+                    painter.rect_filled(wr, 8.0, panel);
+                    let stroke = if self.layout_sel == Some(i) {
+                        egui::Stroke::new(2.5, egui::Color32::from_rgb(245, 158, 11))
+                    } else {
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139))
+                    };
+                    painter.rect_stroke(wr, 8.0, stroke);
+                    if !w.label.is_empty() {
+                        painter.text(
+                            egui::pos2(wr.left() + 10.0, wr.top() + 12.0),
+                            egui::Align2::LEFT_CENTER,
+                            &w.label,
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::from_rgb(45, 125, 210),
+                        );
+                    }
+                    let val = match w.bind.as_str() {
+                        "spd.status" => if self.status.ok { self.status.status.clone() } else { "SEHAT".into() },
+                        "sensor.temp" => "28.4C".into(),
+                        "sensor.hum" => "65%".into(),
+                        "sensor.press" => "1012hPa".into(),
+                        "time.hhmm" => "17:56".into(),
+                        "wifi.ip" => if self.status.ok { self.status.ip.clone() } else { "192.168.4.1".into() },
+                        "wifi.rssi" => "-55 dBm".into(),
+                        "board.temp" => "42C".into(),
+                        "board.heap" => "82%".into(),
+                        "spd.no" => "terbuka".into(),
+                        "spd.nc" => "TERTUTUP".into(),
+                        _ => w.label.clone(),
+                    };
+                    if w.kind == "gauge" {
+                        let bar = egui::Rect::from_min_size(
+                            egui::pos2(wr.left() + 10.0, wr.bottom() - 24.0),
+                            egui::vec2(wr.width() - 20.0, 12.0),
+                        );
+                        painter.rect_stroke(bar, 4.0, egui::Stroke::new(1.0, fg));
+                        let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * 0.65, bar.height()));
+                        painter.rect_filled(fill, 4.0, egui::Color32::from_rgb(45, 125, 210));
+                    }
+                    if w.kind != "text" || w.bind.is_empty() {
+                        painter.text(
+                            egui::pos2(wr.left() + 10.0, wr.top() + if w.label.is_empty() { 24.0 } else { 40.0 }),
+                            egui::Align2::LEFT_CENTER,
+                            val,
+                            egui::FontId::proportional(if w.bind == "spd.status" { 34.0 } else { 22.0 }),
+                            if w.bind == "spd.status" { status_color(&self.status.status) } else { fg },
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                // properti widget terpilih
+                if let Some(i) = self.layout_sel {
+                    if i < self.layout_widgets.len() {
+                        ui.strong(format!("Widget terpilih: {} ({})", self.layout_widgets[i].label, self.layout_widgets[i].kind));
+                        ui.horizontal(|ui| {
+                            ui.label("Label:");
+                            ui.add(egui::TextEdit::singleline(&mut self.layout_widgets[i].label).desired_width(160.0));
+                            ui.label("Binding data:");
+                            egui::ComboBox::from_id_salt("bind")
+                                .selected_text(if self.layout_widgets[i].bind.is_empty() { "(teks tetap)".to_string() } else { self.layout_widgets[i].bind.clone() })
+                                .show_ui(ui, |ui| {
+                                    for b in ["", "spd.status", "spd.no", "spd.nc", "sensor.temp", "sensor.hum", "sensor.press", "time.hhmm", "wifi.ip", "wifi.rssi", "board.temp", "board.heap"] {
+                                        ui.selectable_value(&mut self.layout_widgets[i].bind, b.into(), if b.is_empty() { "(teks tetap)" } else { b });
+                                    }
+                                });
+                            if ui.button("🗑 Hapus widget").clicked() {
+                                self.layout_widgets.remove(i);
+                                self.layout_sel = None;
+                            }
+                        });
+                        if self.layout_sel.is_some() {
+                            let w = &mut self.layout_widgets[i];
+                            ui.horizontal(|ui| {
+                                ui.label("X"); ui.add(egui::Slider::new(&mut w.x, 0.0..=300.0));
+                                ui.label("Y"); ui.add(egui::Slider::new(&mut w.y, 0.0..=220.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Lebar"); ui.add(egui::Slider::new(&mut w.w, 40.0..=320.0));
+                                ui.label("Tinggi"); ui.add(egui::Slider::new(&mut w.h, 24.0..=240.0));
+                            });
+                        }
+                    }
+                } else {
+                    ui.weak("Klik widget di kanvas untuk memilih, lalu drag untuk menggeser.");
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label("IP board:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    if ui.add(egui::Button::new("📤 Kirim layout ke board").min_size(egui::vec2(200.0, 34.0))).clicked() {
+                        let widgets: Vec<String> = self.layout_widgets.iter().map(|w| {
+                            format!(
+                                "{{\"type\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\",\"bind\":\"{}\"{}}}",
+                                w.kind, w.x as i32, w.y as i32, w.w as i32, w.h as i32,
+                                w.label.replace('"', "'"), w.bind,
+                                if w.kind == "gauge" { ",\"min\":0,\"max\":100" } else { "" }
+                            )
+                        }).collect();
+                        let json = format!(
+                            "{{\"device\":\"esp32s3-lcd\",\"screen\":\"ESPScope\",\"theme\":\"{}\",\"widgets\":[{}]}}",
+                            self.layout_theme, widgets.join(",")
+                        );
+                        let ip = self.ip.clone();
+                        let tx = self.tx.clone();
+                        self.layout_status = format!("mengirim layout {} byte ke {ip} …", json.len());
+                        std::thread::spawn(move || {
+                            let msg = match format!("{ip}:80").parse::<std::net::SocketAddr>() {
+                                Ok(sa) => match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+                                    Ok(mut st) => {
+                                        let _ = st.set_read_timeout(Some(Duration::from_secs(3)));
+                                        let req = format!(
+                                            "POST /layout HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            json.len(), json
+                                        );
+                                        let _ = st.write_all(req.as_bytes());
+                                        let mut body = String::new();
+                                        let _ = st.read_to_string(&mut body);
+                                        format!("layout terkirim: {}", body.split("\r\n\r\n").nth(1).unwrap_or("").trim())
+                                    }
+                                    Err(e) => format!("gagal konek {ip}: {e} (board harus firmware LCD + WiFi sama)"),
+                                },
+                                Err(_) => format!("IP tidak valid: {ip}"),
+                            };
+                            let _ = tx.send(Msg::ProvDone(msg));
+                        });
+                    }
+                    if ui.button("💾 Simpan layout.json").clicked() {
+                        let widgets: Vec<String> = self.layout_widgets.iter().map(|w| {
+                            format!("{{\"type\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\",\"bind\":\"{}\"}}",
+                                w.kind, w.x as i32, w.y as i32, w.w as i32, w.h as i32, w.label.replace('"', "'"), w.bind)
+                        }).collect();
+                        let json = format!("{{\"theme\":\"{}\",\"widgets\":[{}]}}", self.layout_theme, widgets.join(","));
+                        let path = format!("{}/layout.json", self.project_dir);
+                        match std::fs::write(&path, json) {
+                            Ok(_) => self.layout_status = format!("tersimpan di {path}"),
+                            Err(e) => self.layout_status = format!("gagal simpan: {e}"),
+                        }
+                    }
+                });
+                if !self.layout_status.is_empty() {
+                    ui.monospace(&self.layout_status);
+                }
+                if !self.prov_status.is_empty() {
+                    ui.monospace(&self.prov_status);
+                }
+                ui.weak("Kirim layout butuh board firmware varian LCD (ILI9341/ST7789) dan terhubung WiFi yang sama. Tanpa LCD fisik, kanvas ini jadi preview-nya.");
                 });
             }
             Tab::Desain => {
