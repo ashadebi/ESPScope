@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ESPScope
+Comment=ESP32 design, provisioning, flash and monitor
+Exec=/home/ashadebi/.local/bin/espscope
+Terminal=false
+Categories=Development;Utility;

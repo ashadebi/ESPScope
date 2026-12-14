@@ -426,8 +426,8 @@ impl eframe::App for App {
                 ui.heading("SPD Monitor");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Monitor, "Monitor");
-                ui.selectable_value(&mut self.tab, Tab::Desain, "Desain Otomatis");
-                ui.selectable_value(&mut self.tab, Tab::Provisioning, "Provisioning WiFi");
+                ui.selectable_value(&mut self.tab, Tab::Desain, "Automatic Design");
+                ui.selectable_value(&mut self.tab, Tab::Provisioning, "WiFi Provisioning");
                 ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
                 ui.selectable_value(&mut self.tab, Tab::Wiring, "Wiring");
             });
