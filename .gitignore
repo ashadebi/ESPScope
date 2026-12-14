@@ -8,3 +8,6 @@ design/
 *.elf
 __pycache__/
 .DS_Store
+
+desktop/assets-src/
+.venv-local/

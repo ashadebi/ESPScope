@@ -68,6 +68,7 @@ struct App {
     ap_list: Vec<(String, i32)>,
     prov_status: String,
     export_status: String,
+    textures: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 impl App {
@@ -99,9 +100,24 @@ impl App {
             ap_list: Vec::new(),
             prov_status: String::new(),
             export_status: String::new(),
+            textures: std::collections::HashMap::new(),
         };
         app.refresh_ports();
         app
+    }
+
+
+    fn texture(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.textures.get(name) {
+            return Some(t.clone());
+        }
+        let bytes = asset_bytes(name)?;
+        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+        let tex = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+        self.textures.insert(name.to_string(), tex.clone());
+        Some(tex)
     }
 
     fn refresh_ports(&mut self) {
@@ -386,6 +402,103 @@ fn fetch_status(ip: &str) -> Status {
     st
 }
 
+
+fn asset_for(comp_id: &str) -> &'static str {
+    match comp_id {
+        "pc817-2ch" | "pc817-1ch" => "opto",
+        "relay-1ch" | "relay-2ch" | "relay-4ch" => "relay",
+        "hcsr04" => "hcsr04",
+        "dht22" | "dht11" => "dht22",
+        "lcd-ili9341" | "lcd-st7789" | "lcd1602" | "tm1637" => "lcd",
+        "oled" => "oled",
+        "pir" => "pir",
+        "servo" => "servo",
+        "bme280" | "sht31" | "mpu6050" | "bh1750" | "ina219" => "bme280",
+        "ds18b20" => "ds18b20",
+        "soil" => "soil",
+        "gps" | "sim800" => "gps",
+        "rs485" | "pzem" | "eth-w5500" => "rs485",
+        "sdcard" => "sdcard",
+        "rtc" => "rtc",
+        "rc522" => "rc522",
+        "mq" => "mq",
+        "ssr" => "ssr",
+        "neopixel" => "neopixel",
+        "encoder" => "encoder",
+        "button" | "buzzer" => "button",
+        "float" => "float",
+        "ldr" => "ldr",
+        "rain" => "rain",
+        "acs712" => "acs712",
+        "mosfet" => "buck",
+        _ => "bme280",
+    }
+}
+
+fn asset_bytes(name: &str) -> Option<Vec<u8>> {
+    let b64: &str = match name {
+        "board-esp32s3" => include_str!("../assets/board-esp32s3.jpg.b64"),
+        "relay" => include_str!("../assets/relay.jpg.b64"),
+        "hcsr04" => include_str!("../assets/hcsr04.jpg.b64"),
+        "dht22" => include_str!("../assets/dht22.jpg.b64"),
+        "lcd" => include_str!("../assets/lcd.jpg.b64"),
+        "oled" => include_str!("../assets/oled.jpg.b64"),
+        "buck" => include_str!("../assets/buck.jpg.b64"),
+        "pir" => include_str!("../assets/pir.jpg.b64"),
+        "servo" => include_str!("../assets/servo.jpg.b64"),
+        "bme280" => include_str!("../assets/bme280.jpg.b64"),
+        "ds18b20" => include_str!("../assets/ds18b20.jpg.b64"),
+        "soil" => include_str!("../assets/soil.jpg.b64"),
+        "gps" => include_str!("../assets/gps.jpg.b64"),
+        "rs485" => include_str!("../assets/rs485.jpg.b64"),
+        "sdcard" => include_str!("../assets/sdcard.jpg.b64"),
+        "rtc" => include_str!("../assets/rtc.jpg.b64"),
+        "rc522" => include_str!("../assets/rc522.jpg.b64"),
+        "mq" => include_str!("../assets/mq.jpg.b64"),
+        "opto" => include_str!("../assets/opto.jpg.b64"),
+        "ssr" => include_str!("../assets/ssr.jpg.b64"),
+        "neopixel" => include_str!("../assets/neopixel.jpg.b64"),
+        "encoder" => include_str!("../assets/encoder.jpg.b64"),
+        "button" => include_str!("../assets/button.jpg.b64"),
+        "float" => include_str!("../assets/float.jpg.b64"),
+        "ldr" => include_str!("../assets/ldr.jpg.b64"),
+        "rain" => include_str!("../assets/rain.jpg.b64"),
+        "acs712" => include_str!("../assets/acs712.jpg.b64"),
+        _ => return None,
+    };
+    base64_decode(b64)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 { return None; }
+        let mut acc: u32 = 0;
+        let mut n = 0;
+        for &c in chunk {
+            if c == b'=' { break; }
+            acc = (acc << 6) | val(c)?;
+            n += 1;
+        }
+        acc <<= 6 * (4 - n);
+        out.push((acc >> 16) as u8);
+        if n > 2 { out.push((acc >> 8) as u8); }
+        if n > 3 { out.push(acc as u8); }
+    }
+    Some(out)
+}
+
 fn status_color(s: &str) -> egui::Color32 {
     match s {
         "SEHAT" => egui::Color32::from_rgb(74, 222, 128),
@@ -584,53 +697,185 @@ impl eframe::App for App {
                     ui.weak(a);
                 }
 
-                // diagram wiring sederhana: board di tengah, komponen kiri/kanan
-                let rows = design.assigned.len().max(1);
-                let h = (rows as f32 * 54.0 + 30.0).clamp(140.0, 420.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                let board_rect = egui::Rect::from_center_size(
-                    rect.center(),
-                    egui::vec2(170.0, 90.0),
-                );
-                painter.rect_filled(board_rect, 8.0, egui::Color32::from_rgb(30, 58, 95));
-                painter.text(
-                    board_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{}\n{}MB/{}MB", board.chip, board.flash_mb, board.psram_mb),
-                    egui::FontId::proportional(13.0),
-                    egui::Color32::WHITE,
-                );
-                for (i, a) in design.assigned.iter().enumerate() {
-                    let left = i % 2 == 0;
-                    let row = i / 2;
-                    let y = rect.top() + 34.0 + row as f32 * 54.0;
-                    let cx = if left { rect.left() + 130.0 } else { rect.right() - 130.0 };
-                    let crect = egui::Rect::from_center_size(
-                        egui::pos2(cx, y),
-                        egui::vec2(230.0, 46.0),
+                // Diagram wiring realistis: foto perangkat kiri/kanan, board di
+                // tengah, garis berwarna per pin menuju titik pin di board.
+                {
+                    let rows = ((design.assigned.len() + 1) / 2).max(1);
+                    let h = (rows as f32 * 168.0 + 20.0).clamp(220.0, 900.0);
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), h),
+                        egui::Sense::hover(),
                     );
-                    painter.rect_filled(crect, 6.0, egui::Color32::from_rgb(51, 65, 85));
-                    let pins_txt = a
-                        .pins
-                        .iter()
-                        .map(|(n, g)| format!("{n}→{g}"))
-                        .collect::<Vec<_>>()
-                        .join("  ");
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(248, 250, 252));
+
+                    // board di tengah (foto realistis)
+                    let board_w = 150.0;
+                    let board_h = (h - 40.0).clamp(200.0, 460.0);
+                    let board_rect = egui::Rect::from_center_size(
+                        rect.center(),
+                        egui::vec2(board_w, board_h),
+                    );
+                    if let Some(tex) = self.texture(ctx, "board-esp32s3") {
+                        painter.image(
+                            tex.id(),
+                            board_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    painter.rect_stroke(board_rect, 6.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 58, 95)));
                     painter.text(
-                        crect.center(),
+                        egui::pos2(board_rect.center().x, board_rect.bottom() + 12.0),
                         egui::Align2::CENTER_CENTER,
-                        format!("{}\n{}", a.comp.name, pins_txt),
-                        egui::FontId::proportional(11.0),
-                        egui::Color32::WHITE,
+                        format!("{} · {}MB/{}MB", board.name, board.flash_mb, board.psram_mb),
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_rgb(15, 23, 42),
                     );
-                    let from = if left { crect.right_center() } else { crect.left_center() };
-                    let to = if left { board_rect.left_center() } else { board_rect.right_center() };
-                    painter.line_segment(
-                        [from, to],
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(56, 189, 248)),
-                    );
+
+                    let palette = [
+                        egui::Color32::from_rgb(220, 38, 38),
+                        egui::Color32::from_rgb(37, 99, 235),
+                        egui::Color32::from_rgb(22, 163, 74),
+                        egui::Color32::from_rgb(217, 119, 6),
+                        egui::Color32::from_rgb(147, 51, 234),
+                        egui::Color32::from_rgb(8, 145, 178),
+                        egui::Color32::from_rgb(219, 39, 119),
+                        egui::Color32::from_rgb(65, 65, 65),
+                    ];
+                    let mut color_i = 0usize;
+                    // titik pin di tepi board, diurutkan per sisi
+                    let mut left_pin_y = board_rect.top() + 24.0;
+                    let mut right_pin_y = board_rect.top() + 24.0;
+
+                    for (i, a) in design.assigned.iter().enumerate() {
+                        let left = i % 2 == 0;
+                        let row = i / 2;
+                        let cy = rect.top() + 92.0 + row as f32 * 168.0;
+                        let img_w = 150.0;
+                        let img_h = 118.0;
+                        let cx = if left {
+                            rect.left() + img_w / 2.0 + 16.0
+                        } else {
+                            rect.right() - img_w / 2.0 - 16.0
+                        };
+                        let crect = egui::Rect::from_center_size(
+                            egui::pos2(cx, cy),
+                            egui::vec2(img_w, img_h),
+                        );
+                        let asset = asset_for(a.comp.id);
+                        if let Some(tex) = self.texture(ctx, asset) {
+                            painter.image(
+                                tex.id(),
+                                crect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            painter.rect_filled(crect, 8.0, egui::Color32::from_rgb(51, 65, 85));
+                        }
+                        painter.rect_stroke(crect, 6.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 116, 139)));
+                        painter.text(
+                            egui::pos2(cx, crect.bottom() + 11.0),
+                            egui::Align2::CENTER_CENTER,
+                            if a.instance > 1 {
+                                format!("{} #{}", a.comp.name, a.instance)
+                            } else {
+                                a.comp.name.to_string()
+                            },
+                            egui::FontId::proportional(11.5),
+                            egui::Color32::from_rgb(15, 23, 42),
+                        );
+
+                        // garis per pin: komponen -> pin board, plus VCC/GND
+                        let mut wires: Vec<(String, String)> = a.pins.clone();
+                        wires.push(("VCC".into(), a.comp.vcc.to_string()));
+                        wires.push(("GND".into(), "GND".into()));
+                        let n = wires.len() as f32;
+                        for (wi, (pin, gpio)) in wires.iter().enumerate() {
+                            let color = if pin == "VCC" {
+                                egui::Color32::from_rgb(220, 38, 38)
+                            } else if pin == "GND" {
+                                egui::Color32::from_rgb(30, 30, 30)
+                            } else {
+                                let c = palette[color_i % palette.len()];
+                                color_i += 1;
+                                c
+                            };
+                            let from_y = crect.top() + (wi as f32 + 0.5) * (img_h / n);
+                            let from = if left {
+                                egui::pos2(crect.right(), from_y)
+                            } else {
+                                egui::pos2(crect.left(), from_y)
+                            };
+                            let (to, label_pos, align) = if left {
+                                let y = left_pin_y;
+                                left_pin_y += 17.0;
+                                if left_pin_y > board_rect.bottom() - 12.0 {
+                                    left_pin_y = board_rect.top() + 24.0;
+                                }
+                                (
+                                    egui::pos2(board_rect.left(), y),
+                                    egui::pos2(board_rect.left() - 4.0, y),
+                                    egui::Align2::RIGHT_CENTER,
+                                )
+                            } else {
+                                let y = right_pin_y;
+                                right_pin_y += 17.0;
+                                if right_pin_y > board_rect.bottom() - 12.0 {
+                                    right_pin_y = board_rect.top() + 24.0;
+                                }
+                                (
+                                    egui::pos2(board_rect.right(), y),
+                                    egui::pos2(board_rect.right() + 4.0, y),
+                                    egui::Align2::LEFT_CENTER,
+                                )
+                            };
+                            // kabel melengkung (polyline bezier sederhana)
+                            let mid_x = (from.x + to.x) / 2.0;
+                            let mut pts = Vec::new();
+                            for t in 0..=20 {
+                                let t = t as f32 / 20.0;
+                                let p0 = from;
+                                let p1 = egui::pos2(mid_x, from.y);
+                                let p2 = egui::pos2(mid_x, to.y);
+                                let p3 = to;
+                                let mt = 1.0 - t;
+                                pts.push(egui::pos2(
+                                    mt * mt * mt * p0.x
+                                        + 3.0 * mt * mt * t * p1.x
+                                        + 3.0 * mt * t * t * p2.x
+                                        + t * t * t * p3.x,
+                                    mt * mt * mt * p0.y
+                                        + 3.0 * mt * mt * t * p1.y
+                                        + 3.0 * mt * t * t * p2.y
+                                        + t * t * t * p3.y,
+                                ));
+                            }
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, color)));
+                            painter.circle_filled(from, 3.5, color);
+                            painter.circle_filled(to, 4.0, color);
+                            painter.circle_stroke(to, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
+                            // label pin di sisi komponen, GPIO di sisi board
+                            painter.text(
+                                egui::pos2(
+                                    if left { from.x + 5.0 } else { from.x - 5.0 },
+                                    from.y - 7.0,
+                                ),
+                                if left { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
+                                pin,
+                                egui::FontId::proportional(10.5),
+                                color,
+                            );
+                            painter.text(
+                                label_pos,
+                                align,
+                                gpio,
+                                egui::FontId::proportional(10.5),
+                                color,
+                            );
+                        }
+                    }
                 }
 
                 egui::ScrollArea::vertical()
