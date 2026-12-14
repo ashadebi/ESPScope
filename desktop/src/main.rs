@@ -499,6 +499,26 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+
+fn download_mode_note(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("📥 Cara masuk Download Mode (untuk flash firmware)")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label("Download mode = mode khusus agar ESP32 mau menerima firmware baru lewat USB. Lakukan ini kalau flash gagal / port tidak merespons:");
+            ui.label("1. Sambungkan ESP32 ke laptop pakai kabel USB data (bukan kabel charge saja).");
+            ui.label("2. Tekan dan TAHAN tombol BOOT di board (jangan dilepas dulu).");
+            ui.label("3. Sambil BOOT ditahan, tekan-lepas tombol RST / EN sekali (seperti klik).");
+            ui.label("4. Lepas tombol BOOT. Board sekarang di download mode, siap di-flash.");
+            ui.label("5. Klik tombol Flash di tab Flash & Serial.");
+            ui.add_space(4.0);
+            ui.strong("Keluar dari download mode (menjalankan firmware):");
+            ui.label("• Tekan-lepas tombol RST / EN sekali TANPA menahan BOOT, atau cabut-colok kabel USB.");
+            ui.label("• Kalau serial monitor menampilkan 'waiting for download', board masih di download mode — reset normal seperti di atas.");
+            ui.add_space(4.0);
+            ui.weak("Catatan: port USB bisa hilang-muncul sesaat saat board reset, itu normal. Kalau port tidak muncul sama sekali, ganti kabel USB / port USB lain.");
+        });
+}
+
 fn status_color(s: &str) -> egui::Color32 {
     match s {
         "SEHAT" => egui::Color32::from_rgb(74, 222, 128),
@@ -594,6 +614,9 @@ impl eframe::App for App {
                 } else {
                     ui.label("Klik Pantau untuk mulai membaca status dari ESP32.");
                 }
+                ui.add_space(16.0);
+                ui.separator();
+                download_mode_note(ui);
             }
             Tab::Desain => {
                 let board = &BOARDS[self.board_idx];
@@ -1020,6 +1043,9 @@ impl eframe::App for App {
                 ui.weak("Catatan: serial monitor di tab Flash harus berhenti dulu (port dipakai satu program). Firmware harus yang sudah ada protokol provisioning (firmware SPD / sketch hasil Designer).");
             }
             Tab::Flash => {
+                download_mode_note(ui);
+                ui.add_space(8.0);
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Port:");
                     egui::ComboBox::from_id_salt("port")
