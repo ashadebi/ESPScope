@@ -139,7 +139,8 @@ static String configPage() {
 // Aktif bila build env *-lcd-* (WITH_LCD). Tanpa LCD terpasang pun aman:
 // firmware tetap jalan, gambar dikirim ke SPI yang kosong.
 // Pin LCD SPI: MOSI 11, SCLK 12, MISO 13, CS 10, DC 14, RST 21, BL 48
-// Touch kapasitif CST816 I2C: SDA 8, SCL 9 (opsional)
+// Touch: XPT2046 resistif SPI (T_CS GPIO15, T_IRQ GPIO7 opsional, bus SPI
+// bersama LCD) — modul ILI9341 2.8" umum. Fallback CST816 I2C SDA8 SCL9.
 // Layout dari editor PanelForge dikirim POST /layout (JSON), disimpan
 // di LittleFS, dirender ulang tiap 2 detik / saat status berubah.
 // Bind tersedia: spd.status, spd.no, spd.nc, time.hhmm, board.temp,
@@ -265,6 +266,9 @@ static void lcdSetup() {
   digitalWrite(PIN_BL, HIGH);
   tft.init();
   tft.setRotation(1);  // landscape 320x240
+  // Kalibrasi touch XPT2046 bawaan modul 2.8" (sesuaikan bila meleset)
+  uint16_t calData[5] = {275, 3620, 264, 3532, 1};
+  tft.setTouch(calData);
   Wire.begin(8, 9);    // touch CST816 (kalau ada)
   configTime(7 * 3600, 0, "pool.ntp.org");  // WIB
   if (LittleFS.begin(true) && LittleFS.exists("/layout.json")) {
@@ -301,7 +305,14 @@ static void lcdRoutes() {
 }
 
 // Tap layar: tombol backlight di layout, selain itu cuma log koordinat
+static void handleTouchTap(int lx, int ly);
 static void lcdTouchPoll() {
+  // XPT2046 dulu (modul ILI9341 2.8" resistif)
+  uint16_t txp = 0, typ = 0;
+  if (tft.getTouch(&txp, &typ)) {
+    handleTouchTap((int)txp, (int)typ);
+    return;
+  }
   Wire.beginTransmission(0x15);
   Wire.write(0x01);
   if (Wire.endTransmission(false) != 0) return;  // tidak ada touch
@@ -317,6 +328,10 @@ static void lcdTouchPoll() {
   if (lx > 319) lx = 319;
   if (ly < 0) ly = 0;
   if (ly > 239) ly = 239;
+  handleTouchTap(lx, ly);
+}
+
+static void handleTouchTap(int lx, int ly) {
   addLog("touch " + String(lx) + "," + String(ly));
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) return;
