@@ -326,6 +326,15 @@ body.dim #stage{filter:brightness(.12)}
 .w button:active{background:#0284c7}
 .w button:disabled{background:#334155;color:#94a3b8;cursor:not-allowed}
 .gbar{position:absolute;left:8px;right:8px;bottom:7px;height:11px;border:1px solid #64748b;border-radius:5px}
+.swrow{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:space-between}
+.swlb{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;line-height:1.15}
+.pill{position:relative;flex:none;background:#64748b;border-radius:999px;cursor:pointer;transition:background .25s}
+.pill i{position:absolute;top:50%;left:8%;width:42%;height:76%;transform:translateY(-50%);
+ background:#fff;border-radius:50%;transition:left .25s;display:block}
+.pill.on{background:#0284c7}
+.pill.on i{left:50%}
+.pill.dis{opacity:.45;cursor:not-allowed}
+.swst{font-weight:700;color:#94a3b8;white-space:nowrap;line-height:1.1}
 .gfill{height:100%;width:0;background:#38bdf8;border-radius:5px;transition:width .6s}
 .sehat{color:#4ade80}.rusak{color:#f87171}.putus{color:#fbbf24}.error{color:#f472b6}
 #dots{position:fixed;left:0;right:0;bottom:14px;display:flex;gap:8px;justify-content:center;z-index:5}
@@ -403,7 +412,7 @@ function reservedPin(p){return [10,11,12,13,14,15,17,18,21,48,19,20,43,44].inclu
  ||p<1||p>48||(p>=26&&p<=32);}
 function fitFont(el,base,maxW){ // auto-fit: kecilkan sampai muat lebar widget
  let fs=base;el.style.fontSize=fs+"px";
- while(el.scrollWidth>maxW&&fs>8){fs-=1;el.style.fontSize=fs+"px";}
+ while(el.scrollWidth>maxW&&fs>6){fs-=1;el.style.fontSize=fs+"px";}
  return fs;}
 function render(){
  const n=normalize(layout);screens=n.screens;
@@ -420,23 +429,30 @@ function render(){
   if(hexOk(w.bg_color))d.style.background=w.bg_color;
   if(w.type==="switch"){
    const pin=+(((w.action||{}).pin)??4);
+   const W=w.w||100,H=w.h||40;
    const row=document.createElement("div");row.className="swrow";
    const lb=document.createElement("div");lb.className="swlb";
    lb.textContent=w.label||"Switch";
-   lb.style.fontSize=(w.font_size?w.font_size:Math.max(11,Math.min(22,(w.h||40)*0.34)))+"px";
+   const lbFs=w.font_size?w.font_size:Math.max(8,Math.min(20,H*0.24));
+   lb.style.fontSize=lbFs+"px";
    if(hexOk(w.color))lb.style.color=w.color;
    const pill=document.createElement("div");pill.className="pill";
+   const pillW=Math.max(24,Math.min(W*0.74,H*1.35));
+   const pillH=Math.max(13,Math.min(H*0.38,pillW*0.55));
+   pill.style.width=pillW+"px";pill.style.height=pillH+"px";
    pill.appendChild(document.createElement("i"));
    if(reservedPin(pin)){pill.classList.add("dis");pill.title="Pin cadangan, switch dinonaktifkan";}
    else pill.onclick=async ev=>{ev.stopPropagation();pause();
     try{toast(await(await fetch("/api/gpio?pin="+pin+"&mode=toggle")).text());poll();}
     catch(err){toast("Gagal: board tidak terjangkau");}};
-   row.appendChild(lb);row.appendChild(pill);d.appendChild(row);
-   e.pill=pill;e.pin=pin;
+   const stt=document.createElement("div");stt.className="swst";
+   stt.style.fontSize=Math.max(7,Math.min(13,H*0.18))+"px";
+   row.appendChild(lb);row.appendChild(pill);row.appendChild(stt);d.appendChild(row);
+   e.pill=pill;e.pin=pin;e.swlb=lb;e.lbFs=lbFs;e.swst=stt;
   }else if(w.type==="button"){
    const b=document.createElement("button");
    b.textContent=w.label||"Button";
-   b.style.fontSize=(w.font_size?w.font_size:Math.max(11,Math.min(22,(w.h||40)*0.34)))+"px";
+   b.style.fontSize=(w.font_size?w.font_size:Math.max(9,Math.min(24,(w.h||40)*0.42)))+"px";
    if(hexOk(w.accent))b.style.background=w.accent;
    if(hexOk(w.color))b.style.color=w.color;
    const a=(w.action&&w.action.action)||(w.action&&w.action.backlight?"backlight.toggle":"");
@@ -447,18 +463,28 @@ function render(){
    b.onclick=ev=>{ev.stopPropagation();pause();doAction(w);};
    d.appendChild(b);e.btn=b;
   }else{
-   if(w.label){const lb=document.createElement("div");lb.className="lb";
+   const W=w.w||100,H=w.h||40;
+   const isText=!w.bind; // text tanpa bind: label = isi, jangan dobel
+   let labelRow=0;
+   if(w.label&&!isText){const lb=document.createElement("div");lb.className="lb";
     lb.textContent=w.label;
+    const lbFs=Math.max(7,Math.min(18,H*0.22));
+    lb.style.fontSize=lbFs+"px";lb.style.lineHeight="1.15";
+    labelRow=lbFs*1.15+3;
     if(hexOk(w.accent))lb.style.color=w.accent;
-    d.appendChild(lb);}
+    d.appendChild(lb);e.lb=lb;e.lbFs=lbFs;}
    const vl=document.createElement("div");vl.className="vl";
    const big=(w.type==="clock"||w.bind==="spd.status");
-   e.baseFs=w.font_size?w.font_size:(big?Math.min(44,(w.h||40)*0.62)
-                         :Math.min(30,(w.h||40)*0.46));
+   const availH=Math.max(10,H-labelRow-10-(w.type==="gauge"?Math.max(8,H*0.2)+6:0));
+   e.baseFs=w.font_size?Math.min(w.font_size,availH)
+                        :(big?Math.min(46,availH*0.92):Math.min(32,availH*0.85));
+   e.baseFs=Math.max(8,e.baseFs);
    vl.style.fontSize=e.baseFs+"px";
    if(hexOk(w.color))vl.style.color=w.color;
    d.appendChild(vl);e.vl=vl;
    if(w.type==="gauge"){const bar=document.createElement("div");bar.className="gbar";
+    bar.style.height=Math.max(6,Math.min(18,H*0.18))+"px";
+    bar.style.bottom=Math.max(4,H*0.09)+"px";
     const f=document.createElement("div");f.className="gfill";
     if(hexOk(w.accent))f.style.background=w.accent;
     bar.appendChild(f);d.appendChild(bar);e.fill=f;}
@@ -476,9 +502,12 @@ function update(){
   if(e.pill){const on=!!(st.gpio&&st.gpio[e.pin]);
    e.pill.classList.toggle("on",on);
    e.pill.style.background=on&&hexOk(w.accent)?w.accent:"";
+   if(e.swst)e.swst.textContent="GPIO"+e.pin+" "+(on?"ON":"OFF");
+   if(e.swlb)fitFont(e.swlb,e.lbFs||12,(w.w||100)-12);
    return;}
+  if(e.lb)fitFont(e.lb,e.lbFs||10,(w.w||100)-16);
   if(e.btn){fitFont(e.btn,w.font_size?w.font_size
-    :Math.max(11,Math.min(22,(w.h||40)*0.34)),(w.w||100)-26);return;}
+    :Math.max(9,Math.min(24,(w.h||40)*0.42)),(w.w||100)-26);return;}
   if(!e.vl)return;
   const txt=w.bind?bindText(w.bind):(w.label||"");
   e.vl.textContent=txt;
@@ -782,24 +811,31 @@ static void renderLayout() {
     if (type == "switch") {
       int pin = w["action"]["pin"] | 4;
       bool on = digitalRead(pin) == HIGH;
-      int pillW = min(58, ww - 16), pillH = 30;
-      int px = x + ww - pillW - 8, py = y + hh / 2 - pillH / 2;
-      tft.fillRoundRect(px, py, pillW, pillH, 15,
-                        on ? wAccent : (uint16_t)0x6B4D);
-      tft.fillCircle(on ? px + pillW - 15 : px + 15, py + 15, 12, TFT_WHITE);
       String lb = label.isEmpty() ? "Switch" : label;
-      int f = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false) : 4,
-                      ww - pillW - 24);
+      int lf = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false)
+                                      : (hh >= 56 ? 4 : 2), ww - 12);
       tft.setTextColor(wFg, wPanel);
-      tft.drawString(lb, x + 8, y + hh / 2 - 10, f);
+      tft.drawCentreString(lb, x + ww / 2, y + 4, lf);
+      int pillW = max(24, min((int)(ww * 0.74), (int)(hh * 1.35)));
+      int pillH = max(13, min((int)(hh * 0.38), (int)(pillW * 0.55)));
+      int px = x + (ww - pillW) / 2, py = y + (hh - pillH) / 2 + 4;
+      tft.fillRoundRect(px, py, pillW, pillH, pillH / 2,
+                        on ? wAccent : (uint16_t)0x6B4D);
+      int knobR = max(5, pillH / 2 - 3);
+      tft.fillCircle(on ? px + pillW - pillH / 2 : px + pillH / 2,
+                     py + pillH / 2, knobR, TFT_WHITE);
       tft.setTextColor(wAccent, wPanel);
-      tft.drawString(String("GPIO") + pin + (on ? " ON" : " OFF"),
-                     x + 8, y + hh - 18, 2);
+      tft.drawCentreString(String("GPIO") + pin + (on ? " ON" : " OFF"),
+                           x + ww / 2, y + hh - 16, 2);
       continue;
     }
-    if (!label.isEmpty() && type != "button") {
+    bool isText = bind.isEmpty() && type != "button" && type != "gauge";
+    int labelRow = 0;
+    if (!label.isEmpty() && type != "button" && !isText) {
+      int lf = fitFont(label, hh >= 72 ? 4 : 2, ww - 16);
+      labelRow = (lf == 4 ? 28 : 18);
       tft.setTextColor(wAccent, wPanel);
-      tft.drawString(label, x + 8, y + 5, 2);
+      tft.drawString(label, x + 8, y + 4, lf);
     }
     if (type == "gauge") {
       float mn = w["min"] | 0, mx = w["max"] | 100;
@@ -807,13 +843,17 @@ static void renderLayout() {
       float frac = mx > mn ? (v - mn) / (mx - mn) : 0;
       if (frac < 0) frac = 0;
       if (frac > 1) frac = 1;
-      tft.drawRoundRect(x + 8, y + hh - 22, ww - 16, 12, 4, wFg);
-      tft.fillRoundRect(x + 9, y + hh - 21, (int)((ww - 18) * frac), 10, 4, wAccent);
+      int barH = max(6, min(18, (int)(hh * 0.18)));
+      tft.drawRoundRect(x + 8, y + hh - barH - 6, ww - 16, barH, 4, wFg);
+      tft.fillRoundRect(x + 9, y + hh - barH - 5,
+                        (int)((ww - 18) * frac), barH - 2, 4, wAccent);
       String gv = bindText(bind);
-      int gf = fitFont(gv, fontPx > 0 ? fontForPx(fontPx, numericText(gv)) : 4,
-                       ww - 16);
+      int avail = hh - labelRow - barH - 12;
+      int gf = fontPx > 0 ? fontForPx(fontPx, numericText(gv)) : 4;
+      if (avail < 30) gf = 2;
+      gf = fitFont(gv, gf, ww - 16);
       tft.setTextColor(wFg, wPanel);
-      tft.drawString(gv, x + 8, y + 24, gf);
+      tft.drawString(gv, x + 8, y + labelRow + 4, gf);
     } else if (type == "button") {
       tft.fillRoundRect(x + 3, y + 3, ww - 6, hh - 6, 6, wAccent);
       String lb = label.isEmpty() ? "Button" : label;
@@ -830,8 +870,11 @@ static void renderLayout() {
       int font;
       if (fontPx > 0) font = fontForPx(fontPx, numericText(val));
       else font = (type == "clock" || bind == "spd.status") ? 6 : 4;
+      int avail = hh - labelRow - 8;  // nilai tidak menimpa label
+      if (avail < 52 && font >= 6) font = 4;
+      if (avail < 30) font = 2;
       font = fitFont(val, font, ww - 16);
-      tft.drawString(val, x + 8, y + (label.isEmpty() ? 8 : 24), font);
+      tft.drawString(val, x + 8, y + labelRow + 4, font);
     }
   }
 }

@@ -1312,12 +1312,26 @@ impl eframe::App for App {
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139))
                     };
                     painter.rect_stroke(wr, 8.0, stroke);
-                    if !w.label.is_empty() {
+                    // label proporsional thd tinggi widget; text tanpa bind
+                    // tidak didobel (label = isi), switch/button label sendiri
+                    let is_text = w.bind.is_empty() && w.kind != "button"
+                        && w.kind != "switch" && w.kind != "gauge";
+                    let mut label_row = 0.0f32;
+                    if !w.label.is_empty() && !is_text
+                        && w.kind != "button" && w.kind != "switch" {
+                        let mut lfs = (w.h * 0.22).clamp(7.0, 18.0) * scale;
+                        loop {
+                            let g = painter.layout_no_wrap(w.label.clone(),
+                                egui::FontId::proportional(lfs), w_accent);
+                            if g.size().x <= wr.width() - 16.0 || lfs <= 7.0 { break; }
+                            lfs -= 1.0;
+                        }
+                        label_row = lfs * 1.15 + 4.0;
                         painter.text(
-                            egui::pos2(wr.left() + 10.0, wr.top() + 12.0),
+                            egui::pos2(wr.left() + 10.0, wr.top() + label_row / 2.0 + 2.0),
                             egui::Align2::LEFT_CENTER,
                             &w.label,
-                            egui::FontId::proportional(13.0),
+                            egui::FontId::proportional(lfs),
                             w_accent,
                         );
                     }
@@ -1336,29 +1350,46 @@ impl eframe::App for App {
                         _ => w.label.clone(),
                     };
                     if w.kind == "gauge" {
+                        let bar_h = (w.h * 0.18).clamp(6.0, 18.0) * scale;
                         let bar = egui::Rect::from_min_size(
-                            egui::pos2(wr.left() + 10.0, wr.bottom() - 24.0),
-                            egui::vec2(wr.width() - 20.0, 12.0),
+                            egui::pos2(wr.left() + 10.0, wr.bottom() - bar_h - 8.0),
+                            egui::vec2(wr.width() - 20.0, bar_h),
                         );
                         painter.rect_stroke(bar, 4.0, egui::Stroke::new(1.0, fg));
                         let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * 0.65, bar.height()));
                         painter.rect_filled(fill, 4.0, w_accent);
                     }
                     if w.kind == "switch" {
-                        // pill switch: track + knob, label di kiri
-                        let pill_w = (64.0f32).min(wr.width() - 16.0);
-                        let pill = egui::Rect::from_min_size(
-                            egui::pos2(wr.right() - pill_w - 8.0, wr.center().y - 15.0),
-                            egui::vec2(pill_w, 30.0));
-                        painter.rect_filled(pill, 15.0,
-                            if w.switch_on { w_accent } else { egui::Color32::from_rgb(100, 116, 139) });
-                        let knob_x = if w.switch_on { pill.right() - 15.0 } else { pill.left() + 15.0 };
-                        painter.circle_filled(egui::pos2(knob_x, pill.center().y), 12.0, egui::Color32::WHITE);
+                        // label atas proporsional, pill tengah, state bawah —
+                        // semua diskalakan dari ukuran widget (sama dgn /display)
+                        let mut lfs = if w.font_size > 0 { w.font_size as f32 * scale }
+                            else { (w.h * 0.24).clamp(8.0, 20.0) * scale };
+                        loop {
+                            let g = painter.layout_no_wrap(w.label.clone(),
+                                egui::FontId::proportional(lfs), w_fg);
+                            if g.size().x <= wr.width() - 12.0 || lfs <= 7.0 { break; }
+                            lfs -= 1.0;
+                        }
                         painter.text(
-                            egui::pos2(pill.center().x, pill.bottom() + 10.0),
+                            egui::pos2(wr.center().x, wr.top() + lfs * 0.75 + 2.0),
+                            egui::Align2::CENTER_CENTER, &w.label,
+                            egui::FontId::proportional(lfs), w_fg);
+                        let pill_w = (w.w * 0.74).min(w.h * 1.35).max(24.0) * scale;
+                        let pill_h = (w.h * 0.38).min(pill_w / scale * 0.55).max(13.0) * scale;
+                        let pill = egui::Rect::from_center_size(
+                            egui::pos2(wr.center().x, wr.center().y + 4.0 * scale),
+                            egui::vec2(pill_w, pill_h));
+                        painter.rect_filled(pill, pill_h / 2.0,
+                            if w.switch_on { w_accent } else { egui::Color32::from_rgb(100, 116, 139) });
+                        let knob_x = if w.switch_on { pill.right() - pill_h / 2.0 }
+                                     else { pill.left() + pill_h / 2.0 };
+                        painter.circle_filled(egui::pos2(knob_x, pill.center().y),
+                            (pill_h / 2.0 - 3.0).max(4.0), egui::Color32::WHITE);
+                        painter.text(
+                            egui::pos2(wr.center().x, wr.bottom() - (w.h * 0.12).clamp(7.0, 13.0) * scale),
                             egui::Align2::CENTER_CENTER,
                             format!("GPIO{} {}", w.action_pin, if w.switch_on { "ON" } else { "OFF" }),
-                            egui::FontId::proportional(11.0), w_fg);
+                            egui::FontId::proportional((w.h * 0.18).clamp(7.0, 13.0) * scale), w_fg);
                     } else if w.kind == "button" {
                         let inner = wr.shrink(4.0);
                         painter.rect_filled(inner, 7.0, w_accent);
@@ -1375,9 +1406,14 @@ impl eframe::App for App {
                             hex_color(&w.color).unwrap_or(egui::Color32::WHITE));
                     } else if w.kind != "text" || w.bind.is_empty() {
                         let big = w.kind == "clock" || w.bind == "spd.status";
-                        let mut fs = if w.font_size > 0 { w.font_size as f32 * scale }
-                            else if big { (w.h * 0.62).min(44.0) * scale }
-                            else { (w.h * 0.46).min(30.0) * scale };
+                        let avail_h = (wr.height() - label_row - 10.0
+                            - if w.kind == "gauge" { (w.h * 0.2).max(8.0) * scale + 6.0 } else { 0.0 })
+                            .max(10.0);
+                        let mut fs = if w.font_size > 0 {
+                                (w.font_size as f32 * scale).min(avail_h) }
+                            else if big { (avail_h * 0.92).min(46.0 * scale) }
+                            else { (avail_h * 0.85).min(32.0 * scale) };
+                        fs = fs.max(8.0);
                         // auto-fit: kecilkan sampai muat lebar widget
                         loop {
                             let g = painter.layout_no_wrap(val.clone(),
@@ -1386,7 +1422,8 @@ impl eframe::App for App {
                             fs -= 1.0;
                         }
                         painter.text(
-                            egui::pos2(wr.left() + 10.0, wr.top() + if w.label.is_empty() { wr.height() / 2.0 } else { 40.0 }),
+                            egui::pos2(wr.left() + 10.0, wr.top() + label_row
+                                + (wr.height() - label_row) / 2.0),
                             egui::Align2::LEFT_CENTER,
                             val,
                             egui::FontId::proportional(fs),
