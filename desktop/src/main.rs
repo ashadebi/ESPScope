@@ -43,6 +43,7 @@ enum Tab {
     Provisioning,
     Flash,
     Wiring,
+    Alert,
 }
 
 #[derive(Clone)]
@@ -57,6 +58,11 @@ struct LayoutWidget {
     action_pin: i32,       // gpio.toggle / gpio.set
     action_value: i32,     // gpio.set 0/1
     min: f32, max: f32,    // gauge
+    font_size: i32,        // px ruang desain 320x240; 0 = auto proporsional
+    color: String,         // warna teks "#RRGGBB"; kosong = ikut tema
+    bg_color: String,      // warna latar widget; kosong = ikut tema
+    accent: String,        // warna tombol/gauge/switch; kosong = ikut tema
+    switch_on: bool,       // state preview switch di editor
 }
 fn lw(kind: &str, label: &str, bind: &str, x: f32, y: f32, w: f32, h: f32) -> LayoutWidget {
     LayoutWidget {
@@ -64,6 +70,8 @@ fn lw(kind: &str, label: &str, bind: &str, x: f32, y: f32, w: f32, h: f32) -> La
         x, y, w, h,
         action: String::new(), action_target: String::new(),
         action_pin: 4, action_value: 1, min: 0.0, max: 100.0,
+        font_size: 0, color: String::new(), bg_color: String::new(),
+        accent: String::new(), switch_on: false,
     }
 }
 fn default_layout() -> Vec<LayoutWidget> {
@@ -120,6 +128,28 @@ fn layout_templates() -> Vec<(&'static str, &'static str, Vec<LayoutWidget>)> {
         ("Kesehatan Board", "Board", board),
     ]
 }
+fn hex_color(hex: &str) -> Option<egui::Color32> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 { return None; }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+fn color_hex(c: egui::Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+// Picker warna untuk field hex; kosong = ikut tema (tombol reset).
+fn color_field(ui: &mut egui::Ui, label: &str, field: &mut String, fallback: egui::Color32) {
+    ui.label(label);
+    let mut c = hex_color(field).unwrap_or(fallback);
+    if ui.color_edit_button_srgba(&mut c).changed() {
+        *field = color_hex(c);
+    }
+    if field.is_empty() {
+        ui.weak("(tema)");
+    } else if ui.small_button("reset").clicked() {
+        field.clear();
+    }
+}
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
@@ -156,7 +186,7 @@ fn screen_id(name: &str, idx: usize) -> String {
     let id = id.trim_matches('-').to_string();
     if id.is_empty() { format!("screen-{}", idx + 1) } else { id }
 }
-fn build_layout_json(theme: &str, names: &[String], screens: &[Vec<LayoutWidget>]) -> String {
+fn build_layout_json(theme: &str, bg: &str, names: &[String], screens: &[Vec<LayoutWidget>]) -> String {
     let screens_json: Vec<String> = screens.iter().enumerate().map(|(si, widgets)| {
         let ws: Vec<String> = widgets.iter().map(|w| {
             let mut s = format!(
@@ -166,6 +196,17 @@ fn build_layout_json(theme: &str, names: &[String], screens: &[Vec<LayoutWidget>
             );
             if w.kind == "gauge" {
                 s += &format!(",\"min\":{},\"max\":{}", w.min, w.max);
+            }
+            if w.font_size > 0 {
+                s += &format!(",\"font_size\":{}", w.font_size.clamp(8, 72));
+            }
+            for (key, val) in [("color", &w.color), ("bg_color", &w.bg_color), ("accent", &w.accent)] {
+                if hex_color(val).is_some() {
+                    s += &format!(",\"{}\":\"{}\"", key, json_escape(val.trim()));
+                }
+            }
+            if w.kind == "switch" {
+                s += &format!(",\"action\":{{\"action\":\"gpio.toggle\",\"pin\":{}}}", w.action_pin);
             }
             if w.kind == "button" && !w.action.is_empty() {
                 s += &format!(",\"action\":{{\"action\":\"{}\"", json_escape(&w.action));
@@ -191,9 +232,12 @@ fn build_layout_json(theme: &str, names: &[String], screens: &[Vec<LayoutWidget>
             ws.join(",")
         )
     }).collect();
+    let bg_json = if hex_color(bg).is_some() {
+        format!(",\"bg_color\":\"{}\"", json_escape(bg.trim()))
+    } else { String::new() };
     format!(
-        "{{\"version\":2,\"theme\":\"{}\",\"screens\":[{}],\"automations\":[]}}",
-        json_escape(theme), screens_json.join(",")
+        "{{\"version\":2,\"theme\":\"{}\"{},\"screens\":[{}],\"automations\":[]}}",
+        json_escape(theme), bg_json, screens_json.join(",")
     )
 }
 
@@ -262,6 +306,7 @@ struct App {
     layout_screen: usize,
     layout_sel: Option<usize>,
     layout_theme: String,
+    layout_bg: String,  // warna latar layout "#RRGGBB"; kosong = ikut tema
     layout_status: String,
 }
 
@@ -323,6 +368,7 @@ impl App {
             layout_screen: 0,
             layout_sel: None,
             layout_theme: "dark".into(),
+            layout_bg: String::new(),
             layout_status: String::new(),
         };
         app.refresh_ports();
@@ -854,6 +900,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Provisioning, "WiFi Provisioning");
                 ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
                 ui.selectable_value(&mut self.tab, Tab::Wiring, "Wiring");
+                ui.selectable_value(&mut self.tab, Tab::Alert, "Alert");
             });
         });
 
@@ -1137,100 +1184,6 @@ impl eframe::App for App {
                 ui.weak("Preview asli dari board tampil di log hasil (MQTTPREVIEW ...). Publish butuh WiFi board sudah konek ke internet/LAN broker.");
                 ui.add_space(8.0);
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.heading("✈️ Telegram — alert push ke bot");
-                ui.weak("Buat bot via @BotFather (dapat token), chat ID dari @userinfobot atau getUpdates. Token jangan dibagikan ke siapa pun. Alert terkirim otomatis saat status berubah; board harus konek WiFi internet.");
-                ui.horizontal(|ui| {
-                    ui.label("Bot token:");
-                    ui.add(egui::TextEdit::singleline(&mut self.tg_token).password(true).desired_width(320.0));
-                });
-                ui.weak("Placeholder: {panel} {status} {status_lama} {ip} {rssi} {uptime} {sensor.temp} {sensor.hum} {sensor.press} {no} {nc} {heap} {pin} {nilai} {ambang}");
-                ui.horizontal(|ui| {
-                    ui.label("Template status:");
-                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_status).desired_width(420.0).desired_rows(2));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Template test:");
-                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_test).desired_width(420.0).desired_rows(2));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Template GPIO/relay:");
-                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_gpio).desired_width(420.0).desired_rows(1));
-                    ui.label("Pin dipantau (-1=mati):");
-                    ui.add(egui::TextEdit::singleline(&mut self.tg_gpio_pin).desired_width(50.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Template sensor:");
-                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_sensor).desired_width(420.0).desired_rows(1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Sensor:");
-                    egui::ComboBox::from_id_salt("tg-sensor-bind")
-                        .selected_text(self.tg_sensor_bind.clone())
-                        .show_ui(ui, |ui| {
-                            for b in ["temp", "hum", "press"] {
-                                ui.selectable_value(&mut self.tg_sensor_bind, b.into(), b);
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("tg-sensor-op")
-                        .selected_text(self.tg_sensor_op.clone())
-                        .show_ui(ui, |ui| {
-                            for op in [">", "<"] {
-                                ui.selectable_value(&mut self.tg_sensor_op, op.into(), op);
-                            }
-                        });
-                    ui.label("Ambang:");
-                    ui.add(egui::TextEdit::singleline(&mut self.tg_sensor_val).desired_width(70.0));
-                    ui.weak("Alert sensor: hysteresis + cooldown 5 menit anti-spam.");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Chat ID:");
-                    ui.add(egui::TextEdit::singleline(&mut self.tg_chat).desired_width(200.0));
-                    if ui.button("Simpan semua ke board").clicked() {
-                        if self.tg_token.trim().is_empty() || self.tg_chat.trim().is_empty() {
-                            self.tg_status = "Isi token dan chat ID dulu.".into();
-                        } else if self.live_usb {
-                            self.tg_status = "menyimpan semua via USB …".into();
-                            let esc = |t: &str| t.replace('\t', " ").replace('\n', "\\n");
-                            let cmd = format!("TGALL\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                                self.tg_token.trim(), self.tg_chat.trim(),
-                                esc(&self.tg_tpl_status), esc(&self.tg_tpl_test),
-                                esc(&self.tg_tpl_gpio), esc(&self.tg_tpl_sensor),
-                                self.tg_gpio_pin.trim(), self.tg_sensor_bind,
-                                self.tg_sensor_op, self.tg_sensor_val.trim());
-                            self.serial_cmd(cmd, 3);
-                        } else {
-                            self.tg_status = "menyimpan semua via WiFi …".into();
-                            let body = format!("token={}&chat_id={}&tpl_status={}&tpl_test={}&tpl_gpio={}&tpl_sensor={}&gpio_pin={}&sensor_bind={}&sensor_op={}&sensor_val={}",
-                                urlencode(self.tg_token.trim()), urlencode(self.tg_chat.trim()),
-                                urlencode(&self.tg_tpl_status), urlencode(&self.tg_tpl_test),
-                                urlencode(&self.tg_tpl_gpio), urlencode(&self.tg_tpl_sensor),
-                                urlencode(self.tg_gpio_pin.trim()), urlencode(&self.tg_sensor_bind),
-                                urlencode(&self.tg_sensor_op), urlencode(self.tg_sensor_val.trim()));
-                            self.http_req("POST", "/api/telegram", body);
-                        }
-                    }
-                    if ui.add(egui::Button::new("🔔 Kirim pesan test dari ESP32").min_size(egui::vec2(220.0, 32.0))).clicked() {
-                        self.tg_status = "mengirim pesan test …".into();
-                        if self.live_usb {
-                            self.serial_cmd("TGTEST".into(), 15);
-                        } else {
-                            self.http_req("POST", "/api/telegram/test", String::new());
-                        }
-                    }
-                    if ui.button("Cek status").clicked() {
-                        if self.live_usb {
-                            self.serial_cmd("TGSTATUS".into(), 3);
-                        } else {
-                            self.http_req("GET", "/api/telegram", String::new());
-                        }
-                    }
-                });
-                if !self.tg_status.is_empty() {
-                    ui.monospace(&self.tg_status);
-                }
-                ui.weak("Hasil tampil di log hasil di atas (TELEGRAM_SAVED / TGTEST_OK / TGTEST_FAIL …). Mode koneksi mengikuti pilihan USB/WiFi di atas.");
                 ui.weak("Contoh: LED/resistor di GPIO4 -> OUTPUT -> ON/OFF. Button ke GND -> INPUT_PULLUP -> Baca digital (ditekan=0). Potensio di pin ADC1 -> Baca analog.");
                 });
             }
@@ -1247,10 +1200,12 @@ impl eframe::App for App {
                         ("clock", "Jam", "time.hhmm"),
                         ("gauge", "Gauge", "sensor.hum"),
                         ("button", "Tombol", ""),
+                        ("switch", "Switch", ""),
                     ] {
                         if ui.button(format!("+ {label}")).clicked() {
                             let mut nw = lw(kind, label, bind, 20.0, 20.0, 140.0, 52.0);
                             if kind == "button" { nw.action = "backlight.toggle".into(); }
+                            if kind == "switch" { nw.label = "Lampu".into(); nw.action = "gpio.toggle".into(); }
                             self.layout_screens[self.layout_screen].push(nw);
                             self.layout_sel = Some(self.layout_screens[self.layout_screen].len() - 1);
                         }
@@ -1259,6 +1214,10 @@ impl eframe::App for App {
                     ui.label("Tema:");
                     ui.selectable_value(&mut self.layout_theme, "dark".into(), "Dark");
                     ui.selectable_value(&mut self.layout_theme, "light".into(), "Light");
+                    let theme_bg = if self.layout_theme == "dark" {
+                        egui::Color32::from_rgb(15, 23, 42)
+                    } else { egui::Color32::from_rgb(241, 245, 249) };
+                    color_field(ui, "Latar layout:", &mut self.layout_bg, theme_bg);
                 });
                 ui.horizontal(|ui| {
                     ui.strong("Template:");
@@ -1309,7 +1268,8 @@ impl eframe::App for App {
                 );
                 let painter = ui.painter_at(rect);
                 let dark = self.layout_theme == "dark";
-                let bg = if dark { egui::Color32::from_rgb(16, 23, 42) } else { egui::Color32::WHITE };
+                let bg = hex_color(&self.layout_bg).unwrap_or(
+                    if dark { egui::Color32::from_rgb(16, 23, 42) } else { egui::Color32::WHITE });
                 let panel = if dark { egui::Color32::from_rgb(33, 41, 54) } else { egui::Color32::from_rgb(222, 235, 251) };
                 let fg = if dark { egui::Color32::WHITE } else { egui::Color32::BLACK };
                 painter.rect_filled(rect, 10.0, bg);
@@ -1322,6 +1282,10 @@ impl eframe::App for App {
                         self.layout_sel = self.layout_screens[self.layout_screen].iter().rposition(|w| {
                             lx >= w.x && lx <= w.x + w.w && ly >= w.y && ly <= w.y + w.h
                         });
+                        if let Some(i) = self.layout_sel {
+                            let w = &mut self.layout_screens[self.layout_screen][i];
+                            if w.kind == "switch" { w.switch_on = !w.switch_on; }
+                        }
                     }
                     if resp.dragged() {
                         if let Some(i) = self.layout_sel {
@@ -1337,7 +1301,11 @@ impl eframe::App for App {
                         egui::pos2(rect.left() + w.x * scale, rect.top() + w.y * scale),
                         egui::vec2(w.w * scale, w.h * scale),
                     );
-                    painter.rect_filled(wr, 8.0, panel);
+                    let w_panel = hex_color(&w.bg_color).unwrap_or(panel);
+                    let w_fg = hex_color(&w.color).unwrap_or(fg);
+                    let w_accent = hex_color(&w.accent)
+                        .unwrap_or(egui::Color32::from_rgb(45, 125, 210));
+                    painter.rect_filled(wr, 8.0, w_panel);
                     let stroke = if self.layout_sel == Some(i) {
                         egui::Stroke::new(2.5, egui::Color32::from_rgb(245, 158, 11))
                     } else {
@@ -1350,7 +1318,7 @@ impl eframe::App for App {
                             egui::Align2::LEFT_CENTER,
                             &w.label,
                             egui::FontId::proportional(13.0),
-                            egui::Color32::from_rgb(45, 125, 210),
+                            w_accent,
                         );
                     }
                     let val = match w.bind.as_str() {
@@ -1374,15 +1342,57 @@ impl eframe::App for App {
                         );
                         painter.rect_stroke(bar, 4.0, egui::Stroke::new(1.0, fg));
                         let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * 0.65, bar.height()));
-                        painter.rect_filled(fill, 4.0, egui::Color32::from_rgb(45, 125, 210));
+                        painter.rect_filled(fill, 4.0, w_accent);
                     }
-                    if w.kind != "text" || w.bind.is_empty() {
+                    if w.kind == "switch" {
+                        // pill switch: track + knob, label di kiri
+                        let pill_w = (64.0f32).min(wr.width() - 16.0);
+                        let pill = egui::Rect::from_min_size(
+                            egui::pos2(wr.right() - pill_w - 8.0, wr.center().y - 15.0),
+                            egui::vec2(pill_w, 30.0));
+                        painter.rect_filled(pill, 15.0,
+                            if w.switch_on { w_accent } else { egui::Color32::from_rgb(100, 116, 139) });
+                        let knob_x = if w.switch_on { pill.right() - 15.0 } else { pill.left() + 15.0 };
+                        painter.circle_filled(egui::pos2(knob_x, pill.center().y), 12.0, egui::Color32::WHITE);
                         painter.text(
-                            egui::pos2(wr.left() + 10.0, wr.top() + if w.label.is_empty() { 24.0 } else { 40.0 }),
+                            egui::pos2(pill.center().x, pill.bottom() + 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("GPIO{} {}", w.action_pin, if w.switch_on { "ON" } else { "OFF" }),
+                            egui::FontId::proportional(11.0), w_fg);
+                    } else if w.kind == "button" {
+                        let inner = wr.shrink(4.0);
+                        painter.rect_filled(inner, 7.0, w_accent);
+                        let mut fs = if w.font_size > 0 { w.font_size as f32 * scale }
+                                     else { (w.h * 0.34).clamp(11.0, 22.0) * scale };
+                        loop {
+                            let g = painter.layout_no_wrap(w.label.clone(),
+                                egui::FontId::proportional(fs), w_fg);
+                            if g.size().x <= inner.width() - 10.0 || fs <= 9.0 { break; }
+                            fs -= 1.0;
+                        }
+                        painter.text(inner.center(), egui::Align2::CENTER_CENTER,
+                            &w.label, egui::FontId::proportional(fs),
+                            hex_color(&w.color).unwrap_or(egui::Color32::WHITE));
+                    } else if w.kind != "text" || w.bind.is_empty() {
+                        let big = w.kind == "clock" || w.bind == "spd.status";
+                        let mut fs = if w.font_size > 0 { w.font_size as f32 * scale }
+                            else if big { (w.h * 0.62).min(44.0) * scale }
+                            else { (w.h * 0.46).min(30.0) * scale };
+                        // auto-fit: kecilkan sampai muat lebar widget
+                        loop {
+                            let g = painter.layout_no_wrap(val.clone(),
+                                egui::FontId::proportional(fs), w_fg);
+                            if g.size().x <= wr.width() - 16.0 || fs <= 9.0 { break; }
+                            fs -= 1.0;
+                        }
+                        painter.text(
+                            egui::pos2(wr.left() + 10.0, wr.top() + if w.label.is_empty() { wr.height() / 2.0 } else { 40.0 }),
                             egui::Align2::LEFT_CENTER,
                             val,
-                            egui::FontId::proportional(if w.bind == "spd.status" { 34.0 } else { 22.0 }),
-                            if w.bind == "spd.status" { status_color(&self.status.status) } else { fg },
+                            egui::FontId::proportional(fs),
+                            if w.bind == "spd.status" && w.color.is_empty() {
+                                status_color(&self.status.status)
+                            } else { w_fg },
                         );
                     }
                 }
@@ -1417,6 +1427,30 @@ impl eframe::App for App {
                                 ui.label("Lebar"); ui.add(egui::Slider::new(&mut w.w, 40.0..=320.0));
                                 ui.label("Tinggi"); ui.add(egui::Slider::new(&mut w.h, 24.0..=240.0));
                             });
+                            ui.horizontal(|ui| {
+                                ui.label("Ukuran teks:");
+                                let mut auto = w.font_size == 0;
+                                if ui.checkbox(&mut auto, "auto proporsional").changed() {
+                                    w.font_size = if auto { 0 } else { 24 };
+                                }
+                                if w.font_size > 0 {
+                                    ui.add(egui::Slider::new(&mut w.font_size, 8..=72).suffix(" px"));
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                color_field(ui, "Warna teks:", &mut w.color, fg);
+                                color_field(ui, "Latar:", &mut w.bg_color, panel);
+                                color_field(ui, "Aksen:", &mut w.accent,
+                                    egui::Color32::from_rgb(45, 125, 210));
+                            });
+                            if w.kind == "switch" {
+                                ui.horizontal(|ui| {
+                                    ui.label("Switch GPIO (saklar/relay):");
+                                    ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                    ui.checkbox(&mut w.switch_on, "preview ON");
+                                });
+                                ui.weak("Tap switch di LCD/TV men-toggle GPIO ini. Pin LCD/touch (10,11,12,13,14,15,21,48), USB 19/20, dan input 17/18 ditolak firmware.");
+                            }
                             if w.kind == "gauge" {
                                 ui.horizontal(|ui| {
                                     ui.label("Gauge min:");
@@ -1471,7 +1505,7 @@ impl eframe::App for App {
                     ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
                     if ui.add(egui::Button::new("📤 Kirim layout ke board").min_size(egui::vec2(200.0, 34.0))).clicked() {
                         let fixed = clamp_layout(&mut self.layout_screens);
-                        let json = build_layout_json(&self.layout_theme, &self.layout_screen_names, &self.layout_screens);
+                        let json = build_layout_json(&self.layout_theme, &self.layout_bg, &self.layout_screen_names, &self.layout_screens);
                         if fixed > 0 {
                             self.layout_status = format!("{fixed} widget dijepit ke batas 320x240 sebelum kirim");
                         }
@@ -1501,7 +1535,7 @@ impl eframe::App for App {
                     }
                     if ui.button("💾 Simpan layout.json").clicked() {
                         let fixed = clamp_layout(&mut self.layout_screens);
-                        let json = build_layout_json(&self.layout_theme, &self.layout_screen_names, &self.layout_screens);
+                        let json = build_layout_json(&self.layout_theme, &self.layout_bg, &self.layout_screen_names, &self.layout_screens);
                         if fixed > 0 {
                             self.layout_status = format!("{fixed} widget dijepit ke batas 320x240 sebelum simpan");
                         }
@@ -2146,6 +2180,155 @@ impl eframe::App for App {
                      \x20 PUTUS        dua-duanya terbuka (kabel/supply mati)\n\
                      \x20 ERROR_WIRING dua-duanya tertutup (cek wiring)",
                 );
+            }
+            Tab::Alert => {
+              egui::ScrollArea::vertical().id_salt("alert-page").auto_shrink([false,false]).show(ui, |ui| {
+                ui.heading("Alert — Telegram bot");
+                ui.label("Alert push ke bot Telegram: perubahan status, GPIO/relay, dan sensor melewati ambang. Semua pengaturan Telegram ada di tab ini.");
+                ui.add_space(6.0);
+                // ringkasan konfigurasi saat ini (dari form di bawah)
+                let cfg_summary = format!(
+                    "Ringkasan: token {} · chat ID {} · pin GPIO dipantau {} · sensor {} {} {}",
+                    if self.tg_token.trim().is_empty() { "(belum diisi)" } else { "terisi" },
+                    if self.tg_chat.trim().is_empty() { "(belum diisi)" } else { self.tg_chat.trim() },
+                    self.tg_gpio_pin.trim(), self.tg_sensor_bind,
+                    self.tg_sensor_op, self.tg_sensor_val.trim());
+                ui.strong(cfg_summary);
+                if !self.tg_status.is_empty() {
+                    ui.monospace(format!("Status terakhir: {}", self.tg_status));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Koneksi ke board:");
+                    ui.selectable_value(&mut self.live_usb, true, "USB serial");
+                    ui.selectable_value(&mut self.live_usb, false, "WiFi (HTTP)");
+                    if self.live_usb {
+                        ui.label("Port:");
+                        egui::ComboBox::from_id_salt("alert-port")
+                            .selected_text(if self.port.is_empty() { "(tidak ada)" } else { &self.port })
+                            .show_ui(ui, |ui| {
+                                for p in self.ports.clone() {
+                                    ui.selectable_value(&mut self.port, p.clone(), p);
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_ports();
+                        }
+                    } else {
+                        ui.label("IP ESP32:");
+                        ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    }
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("✈️ Telegram — alert push ke bot");
+                ui.weak("Buat bot via @BotFather (dapat token), chat ID dari @userinfobot atau getUpdates. Token jangan dibagikan ke siapa pun. Alert terkirim otomatis saat status berubah; board harus konek WiFi internet.");
+                ui.horizontal(|ui| {
+                    ui.label("Bot token:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_token).password(true).desired_width(320.0));
+                });
+                ui.weak("Placeholder: {panel} {status} {status_lama} {ip} {rssi} {uptime} {sensor.temp} {sensor.hum} {sensor.press} {no} {nc} {heap} {pin} {nilai} {ambang}");
+                ui.horizontal(|ui| {
+                    ui.label("Template status:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_status).desired_width(420.0).desired_rows(2));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template test:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_test).desired_width(420.0).desired_rows(2));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template GPIO/relay:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_gpio).desired_width(420.0).desired_rows(1));
+                    ui.label("Pin dipantau (-1=mati):");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_gpio_pin).desired_width(50.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template sensor:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_sensor).desired_width(420.0).desired_rows(1));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Sensor:");
+                    egui::ComboBox::from_id_salt("tg-sensor-bind")
+                        .selected_text(self.tg_sensor_bind.clone())
+                        .show_ui(ui, |ui| {
+                            for b in ["temp", "hum", "press"] {
+                                ui.selectable_value(&mut self.tg_sensor_bind, b.into(), b);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("tg-sensor-op")
+                        .selected_text(self.tg_sensor_op.clone())
+                        .show_ui(ui, |ui| {
+                            for op in [">", "<"] {
+                                ui.selectable_value(&mut self.tg_sensor_op, op.into(), op);
+                            }
+                        });
+                    ui.label("Ambang:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_sensor_val).desired_width(70.0));
+                    ui.weak("Alert sensor: hysteresis + cooldown 5 menit anti-spam.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Chat ID:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_chat).desired_width(200.0));
+                    if ui.button("Simpan semua ke board").clicked() {
+                        if self.tg_token.trim().is_empty() || self.tg_chat.trim().is_empty() {
+                            self.tg_status = "Isi token dan chat ID dulu.".into();
+                        } else if self.live_usb {
+                            self.tg_status = "menyimpan semua via USB …".into();
+                            let esc = |t: &str| t.replace('\t', " ").replace('\n', "\\n");
+                            let cmd = format!("TGALL\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                self.tg_token.trim(), self.tg_chat.trim(),
+                                esc(&self.tg_tpl_status), esc(&self.tg_tpl_test),
+                                esc(&self.tg_tpl_gpio), esc(&self.tg_tpl_sensor),
+                                self.tg_gpio_pin.trim(), self.tg_sensor_bind,
+                                self.tg_sensor_op, self.tg_sensor_val.trim());
+                            self.serial_cmd(cmd, 3);
+                        } else {
+                            self.tg_status = "menyimpan semua via WiFi …".into();
+                            let body = format!("token={}&chat_id={}&tpl_status={}&tpl_test={}&tpl_gpio={}&tpl_sensor={}&gpio_pin={}&sensor_bind={}&sensor_op={}&sensor_val={}",
+                                urlencode(self.tg_token.trim()), urlencode(self.tg_chat.trim()),
+                                urlencode(&self.tg_tpl_status), urlencode(&self.tg_tpl_test),
+                                urlencode(&self.tg_tpl_gpio), urlencode(&self.tg_tpl_sensor),
+                                urlencode(self.tg_gpio_pin.trim()), urlencode(&self.tg_sensor_bind),
+                                urlencode(&self.tg_sensor_op), urlencode(self.tg_sensor_val.trim()));
+                            self.http_req("POST", "/api/telegram", body);
+                        }
+                    }
+                    if ui.add(egui::Button::new("🔔 Kirim pesan test dari ESP32").min_size(egui::vec2(220.0, 32.0))).clicked() {
+                        self.tg_status = "mengirim pesan test …".into();
+                        if self.live_usb {
+                            self.serial_cmd("TGTEST".into(), 15);
+                        } else {
+                            self.http_req("POST", "/api/telegram/test", String::new());
+                        }
+                    }
+                    if ui.button("Cek status").clicked() {
+                        if self.live_usb {
+                            self.serial_cmd("TGSTATUS".into(), 3);
+                        } else {
+                            self.http_req("GET", "/api/telegram", String::new());
+                        }
+                    }
+                });
+                if !self.tg_status.is_empty() {
+                    ui.monospace(&self.tg_status);
+                }
+                ui.weak("Hasil tampil di log di bawah (TELEGRAM_SAVED / TGTEST_OK / TGTEST_FAIL …).");
+                ui.add_space(10.0);
+                ui.separator();
+                ui.strong("Hasil / log:");
+                egui::ScrollArea::vertical()
+                    .id_salt("alert-log")
+                    .max_height(200.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for l in &self.live_log {
+                            ui.monospace(l);
+                        }
+                        for l in self.log.iter().rev().take(12).rev() {
+                            ui.monospace(l);
+                        }
+                    });
+              });
             }
         });
     }

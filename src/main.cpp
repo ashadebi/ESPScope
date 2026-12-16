@@ -35,6 +35,20 @@ String tgSensorOp = ">";
 float tgSensorVal = 30.0f;
 static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
 String state = "BOOT", prevState = "";
+// State GPIO terakhir yang diset (switch widget di layout/display):
+// /api/status menyertakannya sebagai "gpio":{"4":1,...}
+static int gpioTrackPin[16];
+static int gpioTrackVal[16];
+static int gpioTrackN = 0;
+static void trackGpio(int pin, int v) {
+  for (int i = 0; i < gpioTrackN; i++)
+    if (gpioTrackPin[i] == pin) { gpioTrackVal[i] = v ? 1 : 0; return; }
+  if (gpioTrackN < 16) {
+    gpioTrackPin[gpioTrackN] = pin;
+    gpioTrackVal[gpioTrackN] = v ? 1 : 0;
+    gpioTrackN++;
+  }
+}
 bool noClosed = false, ncClosed = false;
 uint32_t stateSince = 0, bootMs = 0;
 String logBuf;
@@ -228,8 +242,13 @@ static String jsonStatus() {
   j += "\"board_temp\":" + String(temperatureRead(), 1) + ",";
   j += "\"sensor_temp\":" + (isnan(sensorTemp) ? String("null") : String(sensorTemp, 1)) + ",";
   j += "\"sensor_hum\":" + (isnan(sensorHum) ? String("null") : String(sensorHum, 1)) + ",";
-  j += "\"sensor_press\":" + (isnan(sensorPress) ? String("null") : String(sensorPress, 1));
-  j += "}";
+  j += "\"sensor_press\":" + (isnan(sensorPress) ? String("null") : String(sensorPress, 1)) + ",";
+  j += "\"gpio\":{";
+  for (int i = 0; i < gpioTrackN; i++) {
+    if (i) j += ",";
+    j += "\"" + String(gpioTrackPin[i]) + "\":" + String(gpioTrackVal[i]);
+  }
+  j += "}}";
   return j;
 }
 
@@ -240,6 +259,14 @@ body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;
 .card{max-width:560px;margin:auto;background:#1e293b;border-radius:16px;padding:24px}
 h1{font-size:20px;margin:0 0 4px}.sub{color:#94a3b8;font-size:13px;margin-bottom:20px}
 .big{font-size:42px;font-weight:800;text-align:center;padding:28px 0;border-radius:12px;background:#0f172a}
+.swrow{display:flex;align-items:center;justify-content:space-between;height:100%;gap:6px}
+.swlb{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{flex:none;width:58px;height:30px;border-radius:15px;background:#64748b;
+ position:relative;cursor:pointer;transition:background .2s}
+.pill i{position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;
+ background:#fff;transition:left .2s;display:block}
+.pill.on{background:#0284c7}.pill.on i{left:31px}
+.pill.dis{opacity:.4;cursor:not-allowed}
 .sehat{color:#4ade80}.rusak{color:#f87171}.putus{color:#fbbf24}.error{color:#f472b6}
 table{width:100%;border-collapse:collapse;margin-top:16px}td{padding:8px 4px;border-bottom:1px solid #334155}
 td:last-child{text-align:right;font-weight:600}
@@ -367,13 +394,21 @@ function bindNum(b){
   default:return null;}}
 function normalize(l){
  if(l&&Array.isArray(l.screens)&&l.screens.length)
-  return{screens:l.screens,theme:l.theme||"dark"};
+  return{screens:l.screens,theme:l.theme||"dark",bg:l.bg_color||""};
  if(l&&Array.isArray(l.widgets))
-  return{screens:[{id:"utama",name:"Utama",widgets:l.widgets}],theme:l.theme||"dark"};
- return{screens:DEF.screens,theme:"dark"};}
+  return{screens:[{id:"utama",name:"Utama",widgets:l.widgets}],theme:l.theme||"dark",bg:l.bg_color||""};
+ return{screens:DEF.screens,theme:"dark",bg:""};}
+function hexOk(c){return typeof c==="string"&&/^#[0-9a-fA-F]{6}$/.test(c);}
+function reservedPin(p){return [10,11,12,13,14,15,17,18,21,48,19,20,43,44].includes(p)
+ ||p<1||p>48||(p>=26&&p<=32);}
+function fitFont(el,base,maxW){ // auto-fit: kecilkan sampai muat lebar widget
+ let fs=base;el.style.fontSize=fs+"px";
+ while(el.scrollWidth>maxW&&fs>8){fs-=1;el.style.fontSize=fs+"px";}
+ return fs;}
 function render(){
  const n=normalize(layout);screens=n.screens;
  stage.className=n.theme==="light"?"light":"";
+ stage.style.background=hexOk(n.bg)?n.bg:"";
  if(idx>=screens.length)idx=0; if(idx<0)idx=screens.length-1;
  stage.innerHTML="";els=[];
  const ws=screens[idx].widgets||[];
@@ -382,27 +417,50 @@ function render(){
   d.style.left=(w.x||0)+"px";d.style.top=(w.y||0)+"px";
   d.style.width=(w.w||100)+"px";d.style.height=(w.h||40)+"px";
   const e={w:w};
-  if(w.type==="button"){
+  if(hexOk(w.bg_color))d.style.background=w.bg_color;
+  if(w.type==="switch"){
+   const pin=+(((w.action||{}).pin)??4);
+   const row=document.createElement("div");row.className="swrow";
+   const lb=document.createElement("div");lb.className="swlb";
+   lb.textContent=w.label||"Switch";
+   lb.style.fontSize=(w.font_size?w.font_size:Math.max(11,Math.min(22,(w.h||40)*0.34)))+"px";
+   if(hexOk(w.color))lb.style.color=w.color;
+   const pill=document.createElement("div");pill.className="pill";
+   pill.appendChild(document.createElement("i"));
+   if(reservedPin(pin)){pill.classList.add("dis");pill.title="Pin cadangan, switch dinonaktifkan";}
+   else pill.onclick=async ev=>{ev.stopPropagation();pause();
+    try{toast(await(await fetch("/api/gpio?pin="+pin+"&mode=toggle")).text());poll();}
+    catch(err){toast("Gagal: board tidak terjangkau");}};
+   row.appendChild(lb);row.appendChild(pill);d.appendChild(row);
+   e.pill=pill;e.pin=pin;
+  }else if(w.type==="button"){
    const b=document.createElement("button");
    b.textContent=w.label||"Button";
-   b.style.fontSize=Math.max(11,Math.min(22,(w.h||40)*0.34))+"px";
+   b.style.fontSize=(w.font_size?w.font_size:Math.max(11,Math.min(22,(w.h||40)*0.34)))+"px";
+   if(hexOk(w.accent))b.style.background=w.accent;
+   if(hexOk(w.color))b.style.color=w.color;
    const a=(w.action&&w.action.action)||(w.action&&w.action.backlight?"backlight.toggle":"");
    if(a==="gpio.toggle"||a==="gpio.set"){
     const p=+((w.action||{}).pin);
-    if([10,11,12,13,14,15,17,18,21,48,19,20,43,44].includes(p)||p<1||p>48||(p>=26&&p<=32)){
+    if(reservedPin(p)){
      b.disabled=true;b.title="Pin cadangan, aksi dinonaktifkan";}}
    b.onclick=ev=>{ev.stopPropagation();pause();doAction(w);};
    d.appendChild(b);e.btn=b;
   }else{
    if(w.label){const lb=document.createElement("div");lb.className="lb";
-    lb.textContent=w.label;d.appendChild(lb);}
+    lb.textContent=w.label;
+    if(hexOk(w.accent))lb.style.color=w.accent;
+    d.appendChild(lb);}
    const vl=document.createElement("div");vl.className="vl";
    const big=(w.type==="clock"||w.bind==="spd.status");
-   vl.style.fontSize=(big?Math.min(44,(w.h||40)*0.62)
-                         :Math.min(30,(w.h||40)*0.46))+"px";
+   e.baseFs=w.font_size?w.font_size:(big?Math.min(44,(w.h||40)*0.62)
+                         :Math.min(30,(w.h||40)*0.46));
+   vl.style.fontSize=e.baseFs+"px";
+   if(hexOk(w.color))vl.style.color=w.color;
    d.appendChild(vl);e.vl=vl;
    if(w.type==="gauge"){const bar=document.createElement("div");bar.className="gbar";
     const f=document.createElement("div");f.className="gfill";
+    if(hexOk(w.accent))f.style.background=w.accent;
     bar.appendChild(f);d.appendChild(bar);e.fill=f;}
   }
   stage.appendChild(d);els.push(e);});
@@ -414,11 +472,19 @@ function render(){
  update();}
 function update(){
  els.forEach(e=>{
-  if(!e.vl)return;const w=e.w;
+  const w=e.w;
+  if(e.pill){const on=!!(st.gpio&&st.gpio[e.pin]);
+   e.pill.classList.toggle("on",on);
+   e.pill.style.background=on&&hexOk(w.accent)?w.accent:"";
+   return;}
+  if(e.btn){fitFont(e.btn,w.font_size?w.font_size
+    :Math.max(11,Math.min(22,(w.h||40)*0.34)),(w.w||100)-26);return;}
+  if(!e.vl)return;
   const txt=w.bind?bindText(w.bind):(w.label||"");
   e.vl.textContent=txt;
-  e.vl.className="vl"+(w.bind==="spd.status"?" "+
+  e.vl.className="vl"+(w.bind==="spd.status"&&!hexOk(w.color)?" "+
    ({SEHAT:"sehat",RUSAK:"rusak",PUTUS:"putus"}[st.status]||"error"):"");
+  fitFont(e.vl,e.baseFs||20,(w.w||100)-16);
   if(e.fill){const v=bindNum(w.bind),mn=(w.min??0),mx=(w.max??100);
    let f=(v===null||mx<=mn)?0:(v-mn)/(mx-mn);
    e.fill.style.width=(Math.max(0,Math.min(1,f))*100)+"%";}});}
@@ -603,6 +669,39 @@ static float bindNum(const String& bind) {
   return 0;
 }
 
+// "#RRGGBB" -> RGB565; false bila format salah (pakai warna tema)
+static bool hex565(const String& hex, uint16_t& out) {
+  if (hex.length() != 7 || hex[0] != '#') return false;
+  char* end = nullptr;
+  long v = strtol(hex.c_str() + 1, &end, 16);
+  if (!end || *end != '\0') return false;
+  out = tft.color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+  return true;
+}
+// Font TFT terdekat untuk ukuran px yang diminta (font bawaan TFT_eSPI):
+// 2=16px, 4=26px, 6=48px (angka), 7=48px 7-seg, 8=75px (angka)
+static int fontForPx(int px, bool numeric) {
+  if (px <= 20) return 2;
+  if (px <= 36) return 4;
+  if (numeric) return px <= 60 ? 6 : 8;
+  return 4;  // teks non-angka maks font 4 yang lengkap
+}
+// Kecilkan font sampai teks muat lebar widget (auto-fit)
+static int fitFont(const String& txt, int font, int maxW) {
+  while (font > 2 && tft.textWidth(txt, font) > maxW)
+    font = (font == 8 || font == 7 || font == 6) ? 4 : 2;
+  return font;
+}
+static bool numericText(const String& t) {
+  for (size_t i = 0; i < t.length(); i++) {
+    char c = t[i];
+    if (!(isdigit((unsigned char)c) || c == ':' || c == '.' || c == '-' ||
+          c == '%' || c == 'C'))
+      return false;
+  }
+  return t.length() > 0;
+}
+
 static uint16_t statusColor565() {
   if (state == "SEHAT") return TFT_GREEN;
   if (state == "RUSAK") return TFT_RED;
@@ -667,15 +766,39 @@ static void renderLayout() {
   uint16_t panel = theme == "light" ? 0xDEFB : 0x2124;
   uint16_t fg = theme == "light" ? TFT_BLACK : TFT_WHITE;
   uint16_t accent = 0x2D7F;
+  hex565(doc["bg_color"] | "", bg);  // warna latar layout custom
   tft.fillScreen(bg);
   for (JsonObject w : layoutCurrentWidgets(doc)) {
     String type = w["type"] | "text";
     int x = w["x"] | 0, y = w["y"] | 0, ww = w["w"] | 100, hh = w["h"] | 40;
     String label = w["label"] | "";
     String bind = w["bind"] | "";
-    tft.fillRoundRect(x, y, ww, hh, 6, panel);
-    if (!label.isEmpty()) {
-      tft.setTextColor(accent, panel);
+    uint16_t wPanel = panel, wFg = fg, wAccent = accent;
+    hex565(w["bg_color"] | "", wPanel);
+    hex565(w["color"] | "", wFg);
+    hex565(w["accent"] | "", wAccent);
+    int fontPx = w["font_size"] | 0;  // 0 = auto proporsional
+    tft.fillRoundRect(x, y, ww, hh, 6, wPanel);
+    if (type == "switch") {
+      int pin = w["action"]["pin"] | 4;
+      bool on = digitalRead(pin) == HIGH;
+      int pillW = min(58, ww - 16), pillH = 30;
+      int px = x + ww - pillW - 8, py = y + hh / 2 - pillH / 2;
+      tft.fillRoundRect(px, py, pillW, pillH, 15,
+                        on ? wAccent : (uint16_t)0x6B4D);
+      tft.fillCircle(on ? px + pillW - 15 : px + 15, py + 15, 12, TFT_WHITE);
+      String lb = label.isEmpty() ? "Switch" : label;
+      int f = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false) : 4,
+                      ww - pillW - 24);
+      tft.setTextColor(wFg, wPanel);
+      tft.drawString(lb, x + 8, y + hh / 2 - 10, f);
+      tft.setTextColor(wAccent, wPanel);
+      tft.drawString(String("GPIO") + pin + (on ? " ON" : " OFF"),
+                     x + 8, y + hh - 18, 2);
+      continue;
+    }
+    if (!label.isEmpty() && type != "button") {
+      tft.setTextColor(wAccent, wPanel);
       tft.drawString(label, x + 8, y + 5, 2);
     }
     if (type == "gauge") {
@@ -684,26 +807,41 @@ static void renderLayout() {
       float frac = mx > mn ? (v - mn) / (mx - mn) : 0;
       if (frac < 0) frac = 0;
       if (frac > 1) frac = 1;
-      tft.drawRoundRect(x + 8, y + hh - 22, ww - 16, 12, 4, fg);
-      tft.fillRoundRect(x + 9, y + hh - 21, (int)((ww - 18) * frac), 10, 4, accent);
-      tft.setTextColor(fg, panel);
-      tft.drawString(bindText(bind), x + 8, y + 24, 4);
+      tft.drawRoundRect(x + 8, y + hh - 22, ww - 16, 12, 4, wFg);
+      tft.fillRoundRect(x + 9, y + hh - 21, (int)((ww - 18) * frac), 10, 4, wAccent);
+      String gv = bindText(bind);
+      int gf = fitFont(gv, fontPx > 0 ? fontForPx(fontPx, numericText(gv)) : 4,
+                       ww - 16);
+      tft.setTextColor(wFg, wPanel);
+      tft.drawString(gv, x + 8, y + 24, gf);
     } else if (type == "button") {
-      tft.setTextColor(fg, panel);
-      tft.drawCentreString(label.isEmpty() ? "Button" : label, x + ww / 2,
-                           y + hh / 2 - 10, 4);
+      tft.fillRoundRect(x + 3, y + 3, ww - 6, hh - 6, 6, wAccent);
+      String lb = label.isEmpty() ? "Button" : label;
+      int bf = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false) : 4, ww - 16);
+      uint16_t bc = TFT_WHITE;
+      hex565(w["color"] | "", bc);
+      tft.setTextColor(bc, wAccent);
+      tft.drawCentreString(lb, x + ww / 2, y + hh / 2 - 10, bf);
     } else {
       String val = bind.isEmpty() ? label : bindText(bind);
-      uint16_t c = (bind == "spd.status") ? statusColor565() : fg;
-      tft.setTextColor(c, panel);
-      int font = (type == "clock" || bind == "spd.status") ? 6 : 4;
-      if (tft.textWidth(val, font) > ww - 12) font = 4;
-      if (tft.textWidth(val, font) > ww - 12) font = 2;
+      bool customColor = hex565(w["color"] | "", wFg);
+      uint16_t c = (bind == "spd.status" && !customColor) ? statusColor565() : wFg;
+      tft.setTextColor(c, wPanel);
+      int font;
+      if (fontPx > 0) font = fontForPx(fontPx, numericText(val));
+      else font = (type == "clock" || bind == "spd.status") ? 6 : 4;
+      font = fitFont(val, font, ww - 16);
       tft.drawString(val, x + 8, y + (label.isEmpty() ? 8 : 24), font);
     }
   }
 }
 
+// Siapkan pin switch dari layout: OUTPUT + catat level sekarang ke /api/status
+static void registerSwitchPins(JsonDocument& doc);
+static void registerSwitchPinsFromJson() {
+  JsonDocument doc;
+  if (!deserializeJson(doc, layoutJson)) registerSwitchPins(doc);
+}
 static void lcdSetup() {
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
@@ -720,6 +858,7 @@ static void lcdSetup() {
     f.close();
   }
   if (layoutJson.isEmpty()) layoutJson = FPSTR(DEFAULT_LAYOUT);
+  registerSwitchPinsFromJson();
   renderLayout();
   addLog("LCD aktif, layout PanelForge siap (POST /layout)");
 }
@@ -742,6 +881,7 @@ static void lcdRoutes() {
     }
     layoutJson = body;
     layoutScreenIdx = 0;
+    registerSwitchPins(doc);
     if (LittleFS.begin(true)) {
       File f = LittleFS.open("/layout.json", "w");
       f.print(layoutJson);
@@ -791,16 +931,36 @@ static bool layoutGpioPinOk(int pin) {
   return true;
 }
 
+static void registerSwitchPins(JsonDocument& doc) {
+  JsonArray screens = doc["screens"].as<JsonArray>();
+  auto scan = [](JsonArray widgets) {
+    for (JsonObject w : widgets) {
+      if (String(w["type"] | "") != "switch") continue;
+      int pin = w["action"]["pin"] | 4;
+      if (!layoutGpioPinOk(pin)) continue;
+      pinMode(pin, OUTPUT);
+      trackGpio(pin, digitalRead(pin));
+    }
+  };
+  if (!screens.isNull() && screens.size() > 0) {
+    for (JsonObject sc : screens) scan(sc["widgets"].as<JsonArray>());
+  } else {
+    scan(doc["widgets"].as<JsonArray>());
+  }
+}
+
 static void handleTouchTap(int lx, int ly) {
   addLog("touch " + String(lx) + "," + String(ly));
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) return;
   for (JsonObject w : layoutCurrentWidgets(doc)) {
-    if (String(w["type"] | "") != "button") continue;
+    String wtype = w["type"] | "";
+    if (wtype != "button" && wtype != "switch") continue;
     int x = w["x"] | 0, y = w["y"] | 0, ww = w["w"] | 0, hh = w["h"] | 0;
     if (!(lx >= x && lx < x + ww && ly >= y && ly < y + hh)) continue;
     JsonObject a = w["action"].as<JsonObject>();
     String act = a["action"] | "";
+    if (wtype == "switch" && act.isEmpty()) act = "gpio.toggle";
     if (act.isEmpty() && a["backlight"].is<bool>() && a["backlight"].as<bool>())
       act = "backlight.toggle";  // format legacy v1
     if (act == "backlight.toggle") {
@@ -832,7 +992,9 @@ static void handleTouchTap(int lx, int ly) {
         int v = (act == "gpio.toggle") ? (digitalRead(pin) ? 0 : 1)
                                         : ((a["value"] | 0) ? 1 : 0);
         digitalWrite(pin, v ? HIGH : LOW);
+        trackGpio(pin, v);
         addLog("gpio " + String(pin) + " -> " + String(v));
+        renderLayout();  // switch pill langsung berubah
       }
     } else if (act == "mqtt.publish") {
       String topic = a["topic"] | "espscope/button";
@@ -980,6 +1142,7 @@ static String gpioCmd(const String& cmd, int pin, const String& arg, int val) {
   if (cmd == "WRITE") {
     pinMode(pin, OUTPUT);
     digitalWrite(pin, val ? HIGH : LOW);
+    trackGpio(pin, val);
     return "OK WRITE " + String(pin) + " " + String(val ? 1 : 0);
   }
   if (cmd == "READ") return "READ " + String(pin) + " " + String(digitalRead(pin));
@@ -1162,6 +1325,7 @@ void setup() {
         int v = digitalRead(pin) ? 0 : 1;
         pinMode(pin, OUTPUT);
         digitalWrite(pin, v ? HIGH : LOW);
+        trackGpio(pin, v);
         out = "OK TOGGLE " + String(pin) + " " + String(v);
       }
     }
