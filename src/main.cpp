@@ -8,6 +8,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <HTTPUpdateServer.h>
 #include <DHT.h>
 #include <OneWire.h>
@@ -25,6 +26,13 @@ HTTPUpdateServer updater;
 Preferences prefs;
 
 String cfgSsid, cfgPass, cfgName, cfgWebhook;
+String cfgTgToken, cfgTgChat;  // Telegram bot (token jangan pernah di-log)
+String tgTplStatus, tgTplTest, tgTplGpio, tgTplSensor;
+int tgGpioPin = -1;              // pin dipantau untuk alert GPIO (-1=mati)
+static bool gpioAllowedFwd(int pin);
+String tgSensorBind = "temp";    // temp|hum|press
+String tgSensorOp = ">";
+float tgSensorVal = 30.0f;
 static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
 String state = "BOOT", prevState = "";
 bool noClosed = false, ncClosed = false;
@@ -66,6 +74,143 @@ static void sendWebhook(const String& st) {
   http.end();
 }
 
+
+// ================= Telegram bot alert =================
+// Config NVS: tg_token, tg_chat. Token tidak pernah ditulis ke log/serial.
+// HTTPS ke api.telegram.org; setInsecure = tanpa verifikasi sertifikat CA
+// (praktis untuk ESP32 tanpa bundle CA; risiko MITM di LAN diterima untuk
+// alert, token tetap terenkripsi TLS di perjalanan).
+static String jsonEscape(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
+    else out += c;
+  }
+  return out;
+}
+static bool telegramConfigured() { return !cfgTgToken.isEmpty() && !cfgTgChat.isEmpty(); }
+static String tgChatMasked() {
+  if (cfgTgChat.length() <= 3) return cfgTgChat.isEmpty() ? String("") : String("***");
+  return "***" + cfgTgChat.substring(cfgTgChat.length() - 3);
+}
+static bool telegramSend(const String& text, String* err = nullptr) {
+  if (!telegramConfigured()) { if (err) *err = "token/chat belum diset"; return false; }
+  if (WiFi.status() != WL_CONNECTED) { if (err) *err = "WiFi belum konek"; return false; }
+  WiFiClientSecure client;
+  client.setInsecure();  // lihat catatan di atas
+  client.setTimeout(10);
+  HTTPClient http;
+  String url = "https://api.telegram.org/bot" + cfgTgToken + "/sendMessage";
+  if (!http.begin(client, url)) { if (err) *err = "begin gagal"; return false; }
+  http.addHeader("Content-Type", "application/json");
+  String body = "{\"chat_id\":\"" + jsonEscape(cfgTgChat) +
+                "\",\"text\":\"" + jsonEscape(text) + "\"}";
+  int code = http.POST(body);
+  String resp = code > 0 ? http.getString() : "";
+  http.end();
+  if (code == 200) { addLog("telegram terkirim"); return true; }
+  if (err) *err = "HTTP " + String(code) + (resp.isEmpty() ? "" : " " + resp.substring(0, 120));
+  addLog("telegram gagal HTTP " + String(code));
+  return false;
+}
+
+static String tgDefaultTpl(const String& kind) {
+  if (kind == "test") return "🔔 {panel}\npesan test dari ESP32\nStatus: {status}\nIP: {ip}\nUptime: {uptime}";
+  if (kind == "gpio") return "💡 Lampu {nilai} (GPIO{pin}) — {panel}";
+  if (kind == "sensor") return "🌡 {panel}: sensor {nilai} melewati ambang {ambang}";
+  return "{panel}\nStatus: {status_lama} -> {status}\nIP: {ip}\nUptime: {uptime}";
+}
+static String tgRender(String tpl, const String& oldSt = "", int pin = -1,
+                       const String& nilai = "", const String& ambang = "") {
+  auto rep = [&](const char* k, const String& v) { tpl.replace(k, v); };
+  rep("{panel}", cfgName);
+  rep("{status_lama}", oldSt);
+  rep("{status}", state);
+  rep("{ip}", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
+  rep("{rssi}", String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0));
+  rep("{uptime}", uptimeStr());
+  rep("{sensor.temp}", isnan(sensorTemp) ? String("--") : String(sensorTemp, 1));
+  rep("{sensor.hum}", isnan(sensorHum) ? String("--") : String(sensorHum, 0));
+  rep("{sensor.press}", isnan(sensorPress) ? String("--") : String(sensorPress, 0));
+  rep("{no}", noClosed ? "TERTUTUP" : "terbuka");
+  rep("{nc}", ncClosed ? "TERTUTUP" : "terbuka");
+  rep("{heap}", String(ESP.getFreeHeap()));
+  rep("{pin}", String(pin));
+  rep("{nilai}", nilai);
+  rep("{ambang}", ambang);
+  // placeholder tak dikenal dibiarkan apa adanya
+  return tpl;
+}
+static String tgTplOr(const String& tpl, const String& kind) {
+  return tpl.isEmpty() ? tgDefaultTpl(kind) : tpl;
+}
+static String telegramTestText() {
+  return tgRender(tgTplOr(tgTplTest, "test"));
+}
+static void telegramAlertStatus(const String& oldSt, const String& newSt) {
+  if (!telegramConfigured()) return;
+  String icon = newSt == "SEHAT" ? "✅" : (newSt == "RUSAK" ? "🚨" : "⚠️");
+  telegramSend(icon + " " + tgRender(tgTplOr(tgTplStatus, "status"), oldSt));
+}
+
+
+
+static void tgSaveAll() {
+  prefs.putString("tg_token", cfgTgToken);
+  prefs.putString("tg_chat", cfgTgChat);
+  prefs.putString("tg_tpl_status", tgTplStatus);
+  prefs.putString("tg_tpl_test", tgTplTest);
+  prefs.putString("tg_tpl_gpio", tgTplGpio);
+  prefs.putString("tg_tpl_sensor", tgTplSensor);
+  prefs.putInt("tg_gpio_pin", tgGpioPin);
+  prefs.putString("tg_sensor_bind", tgSensorBind);
+  prefs.putString("tg_sensor_op", tgSensorOp);
+  prefs.putFloat("tg_sensor_val", tgSensorVal);
+}
+static String tgUnescapeTpl(String t) { t.replace("\\n", "\n"); return t; }
+
+// Event alert tambahan: GPIO berubah + sensor melewati ambang
+static void telegramEventsPoll() {
+  if (!telegramConfigured()) return;
+  static int lastGpio = -1;
+  static uint32_t gpioSince = 0;
+  if (tgGpioPin >= 0 && gpioAllowedFwd(tgGpioPin)) {
+    int v = digitalRead(tgGpioPin);
+    if (lastGpio < 0) { lastGpio = v; gpioSince = millis(); }
+    else if (v != lastGpio && millis() - gpioSince > 300) {  // debounce 300ms stabil
+      lastGpio = v; gpioSince = millis();
+      telegramSend(tgRender(tgTplOr(tgTplGpio, "gpio"), "", tgGpioPin,
+                            v ? "ON (HIGH)" : "OFF (LOW)"));
+    }
+  }
+  float cur = NAN;
+  if (tgSensorBind == "temp") cur = sensorTemp;
+  else if (tgSensorBind == "hum") cur = sensorHum;
+  else if (tgSensorBind == "press") cur = sensorPress;
+  if (!isnan(cur)) {
+    static bool over = false;
+    static uint32_t lastSent = 0;
+    bool hit = (tgSensorOp == "<") ? (cur < tgSensorVal) : (cur > tgSensorVal);
+    // hysteresis: reset hanya setelah kembali melewati ambang +-5%
+    float hyst = fabsf(tgSensorVal) * 0.05f + 0.1f;
+    bool cleared = (tgSensorOp == "<") ? (cur > tgSensorVal + hyst)
+                                       : (cur < tgSensorVal - hyst);
+    if (hit && !over && millis() - lastSent > 300000UL) {  // cooldown 5 menit
+      over = true; lastSent = millis();
+      telegramSend(tgRender(tgTplOr(tgTplSensor, "sensor"), "", -1,
+                            String(cur, 1), String(tgSensorVal, 1)));
+    } else if (cleared) {
+      over = false;
+    }
+  }
+}
+
 static String jsonStatus() {
   String j = "{";
   j += "\"panel\":\"" + cfgName + "\",";
@@ -78,7 +223,12 @@ static String jsonStatus() {
   j += "\"wifi\":\"" + String(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("(AP saja)")) + "\",";
   j += "\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
   j += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
-  j += "\"free_heap\":" + String(ESP.getFreeHeap());
+  j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  j += "\"heap_pct\":" + String(100.0f * ESP.getFreeHeap() / ESP.getHeapSize(), 1) + ",";
+  j += "\"board_temp\":" + String(temperatureRead(), 1) + ",";
+  j += "\"sensor_temp\":" + (isnan(sensorTemp) ? String("null") : String(sensorTemp, 1)) + ",";
+  j += "\"sensor_hum\":" + (isnan(sensorHum) ? String("null") : String(sensorHum, 1)) + ",";
+  j += "\"sensor_press\":" + (isnan(sensorPress) ? String("null") : String(sensorPress, 1));
   j += "}";
   return j;
 }
@@ -103,7 +253,7 @@ a{color:#38bdf8}pre{background:#0f172a;padding:12px;border-radius:8px;overflow:a
 <tr><td>WiFi / IP</td><td id="wifi">-</td></tr>
 <tr><td>Uptime</td><td id="up">-</td></tr>
 </table>
-<p><a href="/config">Pengaturan WiFi &amp; webhook</a> · <a href="/update">Update firmware (OTA)</a></p>
+<p><a href="/display">🖥 Display Mode (TV/HDMI)</a> · <a href="/config">Pengaturan WiFi, webhook &amp; Telegram</a> · <a href="/update">Update firmware (OTA)</a></p>
 <pre id="log"></pre></div>
 <script>
 async function tick(){
@@ -122,6 +272,248 @@ async function tick(){
 tick();setInterval(tick,2000);
 </script></body></html>)HTML";
 
+// ================= Display Mode (TV/HDMI lewat browser) =================
+// GET /display: panel full-screen untuk TV/monitor HDMI (browser smart TV /
+// mini PC / Android box membuka http://<ip>/display). Merender layout yang
+// sama dengan LCD (GET /layout, v2 multi-screen / v1), diskalakan dari ruang
+// desain 320x240 ke viewport. Tanpa CDN — jalan offline di LAN/AP board.
+static const char DISPLAY_PAGE[] PROGMEM = R"HTML(<!doctype html><html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESPScope Display</title><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;background:#000;overflow:hidden;
+ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#e2e8f0}
+body.hidecur,body.hidecur *{cursor:none!important}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#stage{position:relative;width:320px;height:240px;flex:none;transform-origin:center center;
+ background:#0f172a;border-radius:6px;overflow:hidden}
+#stage.light{background:#f1f5f9;color:#0f172a}
+body.dim #stage{filter:brightness(.12)}
+.w{position:absolute;background:#1e293b;border-radius:6px;padding:5px 8px;overflow:hidden}
+#stage.light .w{background:#e2e8f0}
+.w .lb{font-size:9px;font-weight:700;letter-spacing:.04em;color:#38bdf8;
+ text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w .vl{font-weight:800;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w button{width:100%;height:100%;border:0;border-radius:6px;background:#0369a1;color:#fff;
+ font:inherit;font-weight:800;cursor:pointer}
+.w button:active{background:#0284c7}
+.w button:disabled{background:#334155;color:#94a3b8;cursor:not-allowed}
+.gbar{position:absolute;left:8px;right:8px;bottom:7px;height:11px;border:1px solid #64748b;border-radius:5px}
+.gfill{height:100%;width:0;background:#38bdf8;border-radius:5px;transition:width .6s}
+.sehat{color:#4ade80}.rusak{color:#f87171}.putus{color:#fbbf24}.error{color:#f472b6}
+#dots{position:fixed;left:0;right:0;bottom:14px;display:flex;gap:8px;justify-content:center;z-index:5}
+#dots i{width:11px;height:11px;border-radius:50%;background:#475569;display:block}
+#dots i.on{background:#38bdf8}
+.ctl{position:fixed;z-index:6;transition:opacity .4s}
+body.hidecur .ctl{opacity:0;pointer-events:none}
+#fs{top:14px;right:14px;background:#1e293bcc;color:#e2e8f0;border:1px solid #475569;
+ border-radius:10px;padding:10px 16px;font-size:17px;cursor:pointer}
+.edge{top:0;bottom:0;width:64px;display:flex;align-items:center;justify-content:center;
+ font-size:44px;color:#e2e8f099;cursor:pointer;user-select:none}
+#prev{left:0}#next{right:0}
+#off{top:14px;left:14px;background:#7f1d1d;color:#fecaca;border-radius:10px;
+ padding:8px 14px;font-size:15px;font-weight:700;display:none}
+#toast{left:50%;bottom:44px;transform:translateX(-50%);background:#1e293bee;color:#e2e8f0;
+ border:1px solid #475569;border-radius:10px;padding:9px 16px;font-size:15px;display:none}
+#sname{top:14px;left:50%;transform:translateX(-50%);color:#94a3b8;font-size:15px;font-weight:700}
+</style></head><body>
+<div id="wrap"><div id="stage"></div></div>
+<div id="off">⚠ Board tidak terjangkau</div>
+<div id="sname" class="ctl"></div>
+<button id="fs" class="ctl">⛶ Fullscreen</button>
+<div id="prev" class="ctl edge">‹</div><div id="next" class="ctl edge">›</div>
+<div id="dots" class="ctl"></div><div id="toast" class="ctl"></div>
+<script>
+"use strict";
+const DEF={version:2,theme:"dark",screens:[{id:"utama",name:"Utama",widgets:[
+ {type:"text",x:10,y:8,w:300,h:28,label:"SPD Monitor"},
+ {type:"value",x:10,y:44,w:300,h:64,label:"Status SPD",bind:"spd.status"},
+ {type:"value",x:10,y:118,w:145,h:52,label:"Kontak NO",bind:"spd.no"},
+ {type:"value",x:165,y:118,w:145,h:52,label:"Kontak NC",bind:"spd.nc"},
+ {type:"clock",x:10,y:180,w:145,h:48,bind:"time.hhmm"},
+ {type:"value",x:165,y:180,w:145,h:48,label:"IP",bind:"wifi.ip"}]}]};
+let layout=DEF,layoutRaw="",screens=DEF.screens,idx=0,st={},pauseUntil=0,els=[];
+const $=id=>document.getElementById(id),stage=$("stage");
+function toast(m){const t=$("toast");t.textContent=m;t.style.display="block";
+ clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",2600);}
+function num(v,d){return (v===null||v===undefined||isNaN(v))?null:+v;}
+function sensor(k){ // status datar (sensor_temp) atau bersarang (sensor.temp_c)
+ if(st["sensor_"+k]!==undefined)return num(st["sensor_"+k]);
+ if(st.sensor)return num(st.sensor[{temp:"temp_c",hum:"humidity",press:"pressure_hpa"}[k]]);
+ return null;}
+function bindText(b){
+ switch(b){
+  case "spd.status":return st.status||"--";
+  case "spd.no":return st.no_closed===undefined?"--":(st.no_closed?"TERTUTUP":"terbuka");
+  case "spd.nc":return st.nc_closed===undefined?"--":(st.nc_closed?"TERTUTUP":"terbuka");
+  case "wifi.ip":return st.ip||"--";
+  case "wifi.rssi":return (st.rssi===undefined?"--":st.rssi+" dBm");
+  case "board.temp":return st.board_temp===undefined?"--":Math.round(st.board_temp)+"C";
+  case "board.heap":return st.heap_pct===undefined?"--":Math.round(st.heap_pct)+"%";
+  case "sensor.temp":{const v=sensor("temp");return v===null?"--C":v.toFixed(1)+"C";}
+  case "sensor.hum":{const v=sensor("hum");return v===null?"--%":Math.round(v)+"%";}
+  case "sensor.press":{const v=sensor("press");return v===null?"--hPa":Math.round(v)+"hPa";}
+  case "time.hhmm":{const d=new Date();
+   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");}
+  default:return "-";}}
+function bindNum(b){
+ switch(b){
+  case "sensor.temp":return sensor("temp");
+  case "sensor.hum":return sensor("hum");
+  case "sensor.press":return sensor("press");
+  case "wifi.rssi":return num(st.rssi);
+  case "board.temp":return num(st.board_temp);
+  case "board.heap":return num(st.heap_pct);
+  default:return null;}}
+function normalize(l){
+ if(l&&Array.isArray(l.screens)&&l.screens.length)
+  return{screens:l.screens,theme:l.theme||"dark"};
+ if(l&&Array.isArray(l.widgets))
+  return{screens:[{id:"utama",name:"Utama",widgets:l.widgets}],theme:l.theme||"dark"};
+ return{screens:DEF.screens,theme:"dark"};}
+function render(){
+ const n=normalize(layout);screens=n.screens;
+ stage.className=n.theme==="light"?"light":"";
+ if(idx>=screens.length)idx=0; if(idx<0)idx=screens.length-1;
+ stage.innerHTML="";els=[];
+ const ws=screens[idx].widgets||[];
+ ws.forEach(w=>{
+  const d=document.createElement("div");d.className="w";
+  d.style.left=(w.x||0)+"px";d.style.top=(w.y||0)+"px";
+  d.style.width=(w.w||100)+"px";d.style.height=(w.h||40)+"px";
+  const e={w:w};
+  if(w.type==="button"){
+   const b=document.createElement("button");
+   b.textContent=w.label||"Button";
+   b.style.fontSize=Math.max(11,Math.min(22,(w.h||40)*0.34))+"px";
+   const a=(w.action&&w.action.action)||(w.action&&w.action.backlight?"backlight.toggle":"");
+   if(a==="gpio.toggle"||a==="gpio.set"){
+    const p=+((w.action||{}).pin);
+    if([10,11,12,13,14,15,17,18,21,48,19,20,43,44].includes(p)||p<1||p>48||(p>=26&&p<=32)){
+     b.disabled=true;b.title="Pin cadangan, aksi dinonaktifkan";}}
+   b.onclick=ev=>{ev.stopPropagation();pause();doAction(w);};
+   d.appendChild(b);e.btn=b;
+  }else{
+   if(w.label){const lb=document.createElement("div");lb.className="lb";
+    lb.textContent=w.label;d.appendChild(lb);}
+   const vl=document.createElement("div");vl.className="vl";
+   const big=(w.type==="clock"||w.bind==="spd.status");
+   vl.style.fontSize=(big?Math.min(44,(w.h||40)*0.62)
+                         :Math.min(30,(w.h||40)*0.46))+"px";
+   d.appendChild(vl);e.vl=vl;
+   if(w.type==="gauge"){const bar=document.createElement("div");bar.className="gbar";
+    const f=document.createElement("div");f.className="gfill";
+    bar.appendChild(f);d.appendChild(bar);e.fill=f;}
+  }
+  stage.appendChild(d);els.push(e);});
+ $("sname").textContent=screens.length>1?(screens[idx].name||screens[idx].id||""):"";
+ const dots=$("dots");dots.innerHTML="";
+ if(screens.length>1)screens.forEach((s,i)=>{const i2=document.createElement("i");
+  if(i===idx)i2.className="on";dots.appendChild(i2);});
+ $("prev").style.display=$("next").style.display=screens.length>1?"flex":"none";
+ update();}
+function update(){
+ els.forEach(e=>{
+  if(!e.vl)return;const w=e.w;
+  const txt=w.bind?bindText(w.bind):(w.label||"");
+  e.vl.textContent=txt;
+  e.vl.className="vl"+(w.bind==="spd.status"?" "+
+   ({SEHAT:"sehat",RUSAK:"rusak",PUTUS:"putus"}[st.status]||"error"):"");
+  if(e.fill){const v=bindNum(w.bind),mn=(w.min??0),mx=(w.max??100);
+   let f=(v===null||mx<=mn)?0:(v-mn)/(mx-mn);
+   e.fill.style.width=(Math.max(0,Math.min(1,f))*100)+"%";}});}
+async function doAction(w){
+ const a=w.action||{},act=a.action||(a.backlight?"backlight.toggle":"");
+ try{
+  if(act==="backlight.toggle"){document.body.classList.toggle("dim");
+   toast(document.body.classList.contains("dim")?"Layar diredupkan":"Layar normal");}
+  else if(act==="screen.next"){idx=(idx+1)%screens.length;render();}
+  else if(act==="screen.prev"){idx=(idx-1+screens.length)%screens.length;render();}
+  else if(act==="screen.goto"){const i=screens.findIndex(s=>s.id===a.target);
+   if(i>=0){idx=i;render();}else toast("Screen tujuan tidak ada: "+a.target);}
+  else if(act==="gpio.set"){
+   const r=await(await fetch("/api/gpio?pin="+a.pin+"&value="+(a.value?1:0))).text();
+   toast(r);}
+  else if(act==="gpio.toggle"){
+   const r=await(await fetch("/api/gpio?pin="+a.pin+"&mode=toggle")).text();toast(r);}
+  else if(act==="mqtt.publish"){
+   const q="/api/mqtt?publish=1&ptopic="+encodeURIComponent(a.topic||"espscope/button")
+    +"&ppayload="+encodeURIComponent(a.payload||"tap");
+   toast(await(await fetch(q)).text());}
+  else toast("Aksi tidak dikenal: "+(act||"(kosong)"));
+ }catch(e){toast("Gagal: board tidak terjangkau");}}
+function pause(){pauseUntil=Date.now()+30000;}
+function go(d){if(screens.length<2)return;pause();
+ idx=(idx+d+screens.length)%screens.length;render();}
+$("prev").onclick=()=>go(-1);$("next").onclick=()=>go(1);
+document.addEventListener("click",pause);
+document.addEventListener("keydown",e=>{
+ if(e.key==="ArrowRight")go(1);else if(e.key==="ArrowLeft")go(-1);
+ else if(e.key==="f"||e.key==="F")toggleFs();});
+function toggleFs(){if(document.fullscreenElement)document.exitFullscreen();
+ else document.documentElement.requestFullscreen().catch(()=>{});}
+$("fs").onclick=e=>{e.stopPropagation();toggleFs();};
+let curT=null;
+document.addEventListener("mousemove",()=>{document.body.classList.remove("hidecur");
+ clearTimeout(curT);curT=setTimeout(()=>document.body.classList.add("hidecur"),3000);});
+function fit(){const s=Math.min(innerWidth/320,innerHeight/240);
+ stage.style.transform="scale("+s+")";}
+addEventListener("resize",fit);
+async function loadLayout(){
+ try{const r=await fetch("/layout");if(!r.ok)throw 0;
+  const t=await r.text();JSON.parse(t);
+  if(t!==layoutRaw){layoutRaw=t;layout=JSON.parse(t);render();}
+ }catch(e){if(!layoutRaw){layout=DEF;render();}}}
+async function poll(){
+ try{const r=await fetch("/api/status");if(!r.ok)throw 0;
+  st=await r.json();$("off").style.display="none";update();
+ }catch(e){$("off").style.display="block";}}
+fit();render();loadLayout();poll();
+setInterval(poll,2000);setInterval(loadLayout,15000);setInterval(update,1000);
+setInterval(()=>{if(screens.length>1&&Date.now()>pauseUntil){
+ idx=(idx+1)%screens.length;render();}},10000);
+</script></body></html>)HTML";
+
+#ifndef WITH_LCD
+// Tanpa LCD: layout tetap bisa disimpan/dibaca untuk Display Mode TV.
+// Validasi ringan (tanpa ArduinoJson): JSON object, ukuran wajar.
+#include <LittleFS.h>
+static const char DEFAULT_LAYOUT_JSON[] PROGMEM =
+  "{\"version\":2,\"theme\":\"dark\",\"screens\":[{\"id\":\"utama\",\"name\":\"Utama\",\"widgets\":["
+  "{\"type\":\"text\",\"x\":10,\"y\":8,\"w\":300,\"h\":28,\"label\":\"SPD Monitor\"},"
+  "{\"type\":\"value\",\"x\":10,\"y\":44,\"w\":300,\"h\":64,\"label\":\"Status SPD\",\"bind\":\"spd.status\"},"
+  "{\"type\":\"value\",\"x\":10,\"y\":118,\"w\":145,\"h\":52,\"label\":\"Kontak NO\",\"bind\":\"spd.no\"},"
+  "{\"type\":\"value\",\"x\":165,\"y\":118,\"w\":145,\"h\":52,\"label\":\"Kontak NC\",\"bind\":\"spd.nc\"},"
+  "{\"type\":\"clock\",\"x\":10,\"y\":180,\"w\":145,\"h\":48,\"bind\":\"time.hhmm\"},"
+  "{\"type\":\"value\",\"x\":165,\"y\":180,\"w\":145,\"h\":48,\"label\":\"IP\",\"bind\":\"wifi.ip\"}]}]}";
+static void layoutRoutesLite() {
+  server.on("/layout", HTTP_GET, []() {
+    if (LittleFS.begin(true) && LittleFS.exists("/layout.json")) {
+      File f = LittleFS.open("/layout.json", "r");
+      String body = f.readString();
+      f.close();
+      if (!body.isEmpty()) { server.send(200, "application/json", body); return; }
+    }
+    server.send_P(200, "application/json", DEFAULT_LAYOUT_JSON);
+  });
+  server.on("/layout", HTTP_POST, []() {
+    String body = server.arg("plain");
+    body.trim();
+    if (body.length() < 2 || body.length() > 32768 || body[0] != '{') {
+      server.send(400, "text/plain", "JSON tidak valid");
+      return;
+    }
+    if (LittleFS.begin(true)) {
+      File f = LittleFS.open("/layout.json", "w");
+      f.print(body);
+      f.close();
+    }
+    addLog("layout diterima untuk Display Mode (" + String(body.length()) + " byte)");
+    server.send(200, "text/plain", "OK");
+  });
+}
+#endif
+
 static String configPage() {
   String h = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>";
   h += "<body style='font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:20px'>";
@@ -130,7 +522,11 @@ static String configPage() {
   h += "SSID WiFi<br><input name=ssid value='" + cfgSsid + "' style='width:100%;padding:8px'><br><br>";
   h += "Password WiFi<br><input name=pass type=password style='width:100%;padding:8px' placeholder='(kosongkan = tetap)'><br><br>";
   h += "Webhook URL (POST JSON saat status berubah, opsional)<br><input name=hook value='" + cfgWebhook + "' style='width:100%;padding:8px'><br><br>";
+  h += "Telegram bot token (dari @BotFather, kosongkan = tetap)<br><input name=tg_token type=password style='width:100%;padding:8px' placeholder='" + String(telegramConfigured() ? "sudah tersimpan" : "123456:ABC...") + "'><br><br>";
+  h += "Telegram chat ID<br><input name=tg_chat value='" + cfgTgChat + "' style='width:100%;padding:8px'><br><br>";
   h += "<button style='padding:10px 20px'>Simpan &amp; restart</button></form>";
+  h += "<form method=POST action=/api/telegram/test><button style='padding:10px 20px'>🔔 Kirim pesan test Telegram</button></form>";
+  h += "<p>Alert Telegram terkirim otomatis saat status berubah (butuh WiFi konek internet).</p>";
   h += "<p><a style='color:#38bdf8' href=/>Kembali</a></p></body>";
   return h;
 }
@@ -572,6 +968,7 @@ static bool gpioAllowed(int pin) {
   if (pin >= 26 && pin <= 32) return false;          // flash/PSRAM
   return true;
 }
+static bool gpioAllowedFwd(int pin) { return gpioAllowed(pin); }
 static String gpioCmd(const String& cmd, int pin, const String& arg, int val) {
   if (!gpioAllowed(pin)) return "ERR pin " + String(pin) + " cadangan/tidak aman";
   if (cmd == "PINMODE") {
@@ -672,13 +1069,51 @@ static void serialProvisionPoll() {
         Serial.println(mqttPublish());
       } else if (line == "MQTTPREVIEW") {
         Serial.println("MQTTPREVIEW " + mqttTopic + " " + mqttPayload());
+      } else if (line.startsWith("TELEGRAM\t")) {
+        int t1 = line.indexOf('\t', 9);
+        String token = t1 > 0 ? line.substring(9, t1) : "";
+        String chat = t1 > 0 ? line.substring(t1 + 1) : "";
+        token.trim(); chat.trim();
+        if (token.isEmpty() || chat.isEmpty()) {
+          Serial.println("ERR TELEGRAM format: TELEGRAM<tab>token<tab>chat_id");
+        } else {
+          cfgTgToken = token; cfgTgChat = chat;
+          prefs.putString("tg_token", cfgTgToken);
+          prefs.putString("tg_chat", cfgTgChat);
+          Serial.println("TELEGRAM_SAVED chat " + tgChatMasked());
+        }
+      } else if (line.startsWith("TGALL\t")) {
+        // TGALL<tab>token<tab>chat<tab>tpl_status<tab>tpl_test<tab>tpl_gpio<tab>tpl_sensor<tab>gpio_pin<tab>bind<tab>op<tab>val
+        String f[11]; int idx = 0, start = 0;
+        for (int i = 0; i <= (int)line.length() && idx < 11; i++) {
+          if (i == (int)line.length() || line[i] == '\t') {
+            f[idx++] = line.substring(start, i); start = i + 1;
+          }
+        }
+        if (!f[1].isEmpty()) cfgTgToken = f[1];
+        if (!f[2].isEmpty()) cfgTgChat = f[2];
+        tgTplStatus = tgUnescapeTpl(f[3]); tgTplTest = tgUnescapeTpl(f[4]);
+        tgTplGpio = tgUnescapeTpl(f[5]); tgTplSensor = tgUnescapeTpl(f[6]);
+        tgGpioPin = f[7].toInt();
+        if (!f[8].isEmpty()) tgSensorBind = f[8];
+        if (!f[9].isEmpty()) tgSensorOp = f[9];
+        tgSensorVal = f[10].toFloat();
+        tgSaveAll();
+        Serial.println("TELEGRAM_SAVED chat " + tgChatMasked());
+      } else if (line == "TGTEST") {
+        String err;
+        if (telegramSend(telegramTestText(), &err)) Serial.println("TGTEST_OK");
+        else Serial.println("TGTEST_FAIL " + err);
+      } else if (line == "TGSTATUS") {
+        Serial.println(String("TGSTATUS configured=") + (telegramConfigured() ? "yes" : "no") +
+                       " chat=" + tgChatMasked());
       } else if (line == "STATUS") {
         Serial.println("STATUS " + jsonStatus());
       } else {
-        Serial.println("ERR perintah tidak dikenal: " + line);
+        Serial.println(line.startsWith("TELEGRAM") || line.startsWith("TGALL") ? "ERR format Telegram salah" : "ERR perintah tidak dikenal: " + line);
       }
       line = "";
-    } else if (line.length() < 300) {
+    } else if (line.length() < 2048) {
       line += c;
     }
   }
@@ -695,6 +1130,16 @@ void setup() {
   cfgPass = prefs.getString("pass", "");
   cfgName = prefs.getString("name", "Panel SPD");
   cfgWebhook = prefs.getString("hook", "");
+  cfgTgToken = prefs.getString("tg_token", "");
+  cfgTgChat = prefs.getString("tg_chat", "");
+  tgTplStatus = prefs.getString("tg_tpl_status", "");
+  tgTplTest = prefs.getString("tg_tpl_test", "");
+  tgTplGpio = prefs.getString("tg_tpl_gpio", "");
+  tgTplSensor = prefs.getString("tg_tpl_sensor", "");
+  tgGpioPin = prefs.getInt("tg_gpio_pin", -1);
+  tgSensorBind = prefs.getString("tg_sensor_bind", "temp");
+  tgSensorOp = prefs.getString("tg_sensor_op", ">");
+  tgSensorVal = prefs.getFloat("tg_sensor_val", 30.0f);
   mqttBroker = prefs.getString("mqtt_broker", "");
   mqttPort = prefs.getInt("mqtt_port", 1883);
   mqttTopic = prefs.getString("mqtt_topic", "espscope/telemetry");
@@ -705,12 +1150,22 @@ void setup() {
   addLog("AP " + String(AP_SSID) + " di " + WiFi.softAPIP().toString());
 
   server.on("/", []() { server.send_P(200, "text/html", PAGE); });
+  server.on("/display", []() { server.send_P(200, "text/html", DISPLAY_PAGE); });
   server.on("/api/status", []() { server.send(200, "application/json", jsonStatus()); });
   server.on("/api/log", []() { server.send(200, "text/plain", logBuf); });
   server.on("/api/gpio", []() {
     int pin = server.arg("pin").toInt();
     String out;
-    if (server.hasArg("pwm")) out = gpioCmd("PWM", pin, "", server.arg("pwm").toInt());
+    if (server.arg("mode") == "toggle") {
+      if (!gpioAllowed(pin)) out = "ERR pin " + String(pin) + " cadangan/tidak aman";
+      else {
+        int v = digitalRead(pin) ? 0 : 1;
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, v ? HIGH : LOW);
+        out = "OK TOGGLE " + String(pin) + " " + String(v);
+      }
+    }
+    else if (server.hasArg("pwm")) out = gpioCmd("PWM", pin, "", server.arg("pwm").toInt());
     else if (server.hasArg("value")) out = gpioCmd("WRITE", pin, "", server.arg("value").toInt());
     else if (server.arg("mode") == "out") out = gpioCmd("PINMODE", pin, "OUT", 0);
     else if (server.arg("mode") == "pullup") out = gpioCmd("PINMODE", pin, "PULLUP", 0);
@@ -731,10 +1186,55 @@ void setup() {
       mqttPort = server.arg("port").toInt();
       if (server.hasArg("topic")) mqttTopic = server.arg("topic");
     }
-    if (server.hasArg("publish")) { server.send(200, "text/plain", mqttPublish()); return; }
+    if (server.hasArg("publish")) {
+      if (server.hasArg("ptopic")) {
+        String payload = server.arg("ppayload");
+        if (payload.length() > 120) payload = payload.substring(0, 120);
+        server.send(200, "text/plain", mqttPublishTo(server.arg("ptopic"), payload));
+      } else server.send(200, "text/plain", mqttPublish());
+      return;
+    }
     server.send(200, "application/json",
       "{\"broker\":\"" + mqttBroker + "\",\"port\":" + String(mqttPort) +
       ",\"topic\":\"" + mqttTopic + "\",\"payload\":" + mqttPayload() + "}");
+  });
+  server.on("/api/telegram", HTTP_GET, []() {
+    server.send(200, "application/json",
+      String("{\"configured\":") + (telegramConfigured() ? "true" : "false") +
+      ",\"chat_id_masked\":\"" + tgChatMasked() +
+      "\",\"tpl_status\":\"" + jsonEscape(tgTplOr(tgTplStatus, "status")) +
+      "\",\"tpl_test\":\"" + jsonEscape(tgTplOr(tgTplTest, "test")) +
+      "\",\"tpl_gpio\":\"" + jsonEscape(tgTplOr(tgTplGpio, "gpio")) +
+      "\",\"tpl_sensor\":\"" + jsonEscape(tgTplOr(tgTplSensor, "sensor")) +
+      "\",\"gpio_pin\":" + String(tgGpioPin) +
+      ",\"sensor_bind\":\"" + tgSensorBind +
+      "\",\"sensor_op\":\"" + tgSensorOp +
+      "\",\"sensor_val\":" + String(tgSensorVal, 1) + "}");
+  });
+  server.on("/api/telegram", HTTP_POST, []() {
+    String token = server.arg("token"), chat = server.arg("chat_id");
+    token.trim(); chat.trim();
+    if (!token.isEmpty()) cfgTgToken = token;
+    if (!chat.isEmpty()) cfgTgChat = chat;
+    if (server.hasArg("tpl_status")) tgTplStatus = server.arg("tpl_status");
+    if (server.hasArg("tpl_test")) tgTplTest = server.arg("tpl_test");
+    if (server.hasArg("tpl_gpio")) tgTplGpio = server.arg("tpl_gpio");
+    if (server.hasArg("tpl_sensor")) tgTplSensor = server.arg("tpl_sensor");
+    if (server.hasArg("gpio_pin")) tgGpioPin = server.arg("gpio_pin").toInt();
+    if (server.hasArg("sensor_bind")) tgSensorBind = server.arg("sensor_bind");
+    if (server.hasArg("sensor_op")) tgSensorOp = server.arg("sensor_op");
+    if (server.hasArg("sensor_val")) tgSensorVal = server.arg("sensor_val").toFloat();
+    tgSaveAll();
+    server.send(200, "application/json",
+      String("{\"ok\":true,\"configured\":") + (telegramConfigured() ? "true" : "false") +
+      ",\"chat_id_masked\":\"" + tgChatMasked() + "\"}");
+  });
+  server.on("/api/telegram/test", HTTP_POST, []() {
+    String err;
+    bool ok = telegramSend(telegramTestText(), &err);
+    server.send(ok ? 200 : 502, "application/json",
+      String("{\"ok\":") + (ok ? "true" : "false") +
+      ",\"error\":\"" + jsonEscape(err) + "\"}");
   });
   server.on("/config", []() { server.send(200, "text/html", configPage()); });
   server.on("/save", HTTP_POST, []() {
@@ -742,6 +1242,8 @@ void setup() {
     prefs.putString("ssid", server.arg("ssid"));
     if (!server.arg("pass").isEmpty()) prefs.putString("pass", server.arg("pass"));
     prefs.putString("hook", server.arg("hook"));
+    if (!server.arg("tg_token").isEmpty()) prefs.putString("tg_token", server.arg("tg_token"));
+    prefs.putString("tg_chat", server.arg("tg_chat"));
     server.send(200, "text/html", "Tersimpan, restart... <a href=/>kembali</a>");
     delay(500);
     ESP.restart();
@@ -749,6 +1251,8 @@ void setup() {
   updater.setup(&server, "/update");
 #ifdef WITH_LCD
   lcdRoutes();
+#else
+  layoutRoutesLite();
 #endif
   server.begin();
 #ifdef WITH_LCD
@@ -784,11 +1288,12 @@ void loop() {
     addLog("status: " + prevState + " -> " + state +
            " (NO=" + (noClosed ? "tutup" : "buka") +
            ", NC=" + (ncClosed ? "tutup" : "buka") + ")");
-    if (!prevState.isEmpty()) sendWebhook(state);
+    if (!prevState.isEmpty()) { sendWebhook(state); telegramAlertStatus(prevState, state); }
 #ifdef WITH_LCD
     renderLayout();
 #endif
     prevState = state;
     stateSince = millis();
   }
+  telegramEventsPoll();
 }

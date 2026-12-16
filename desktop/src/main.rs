@@ -197,6 +197,17 @@ fn build_layout_json(theme: &str, names: &[String], screens: &[Vec<LayoutWidget>
     )
 }
 
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 struct App {
     tab: Tab,
     ip: String,
@@ -235,6 +246,17 @@ struct App {
     mqtt_broker: String,
     mqtt_port: String,
     mqtt_topic: String,
+    tg_token: String,
+    tg_chat: String,
+    tg_status: String,
+    tg_tpl_status: String,
+    tg_tpl_test: String,
+    tg_tpl_gpio: String,
+    tg_tpl_sensor: String,
+    tg_gpio_pin: String,
+    tg_sensor_bind: String,
+    tg_sensor_op: String,
+    tg_sensor_val: String,
     layout_screens: Vec<Vec<LayoutWidget>>,
     layout_screen_names: Vec<String>,
     layout_screen: usize,
@@ -285,6 +307,17 @@ impl App {
             mqtt_broker: "broker.hivemq.com".into(),
             mqtt_port: "1883".into(),
             mqtt_topic: "espscope/telemetry".into(),
+            tg_token: String::new(),
+            tg_chat: String::new(),
+            tg_status: String::new(),
+            tg_tpl_status: "{panel}\nStatus: {status_lama} -> {status}\nIP: {ip}\nUptime: {uptime}".into(),
+            tg_tpl_test: "🔔 {panel}\npesan test dari ESP32\nStatus: {status}\nIP: {ip}".into(),
+            tg_tpl_gpio: "💡 Lampu {nilai} (GPIO{pin}) — {panel}".into(),
+            tg_tpl_sensor: "🌡 {panel}: sensor {nilai} melewati ambang {ambang}".into(),
+            tg_gpio_pin: "-1".into(),
+            tg_sensor_bind: "temp".into(),
+            tg_sensor_op: ">".into(),
+            tg_sensor_val: "30".into(),
             layout_screens: vec![default_layout()],
             layout_screen_names: vec!["Utama".into()],
             layout_screen: 0,
@@ -489,6 +522,36 @@ impl App {
         if self.live_log.len() > 60 {
             self.live_log.drain(0..20);
         }
+    }
+
+
+    // HTTP bebas (method/path/body form) untuk panel Telegram mode WiFi
+    fn http_req(&mut self, method: &str, path: &str, body: String) {
+        let ip = self.ip.clone();
+        let method = method.to_string();
+        let path = path.to_string();
+        self.live_log.push(format!("> {method} http://{ip}{path}"));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match format!("{ip}:80").parse::<std::net::SocketAddr>() {
+                Ok(sa) => match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+                    Ok(mut st) => {
+                        let _ = st.set_read_timeout(Some(Duration::from_secs(15)));
+                        let req = format!(
+                            "{method} {path} HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(), body
+                        );
+                        let _ = st.write_all(req.as_bytes());
+                        let mut resp = String::new();
+                        let _ = st.read_to_string(&mut resp);
+                        resp.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string()
+                    }
+                    Err(e) => format!("gagal konek {ip}: {e}"),
+                },
+                Err(_) => format!("IP tidak valid: {ip}"),
+            };
+            let _ = tx.send(Msg::ProvDone(msg));
+        });
     }
 
     fn run_pio(&mut self, upload: bool) {
@@ -809,6 +872,16 @@ impl eframe::App for App {
                     }
                     ui.label("(AP bawaan: 192.168.4.1)");
                 });
+                ui.horizontal(|ui| {
+                    if ui.button("🖥 Buka Display Mode (TV/HDMI)").clicked() {
+                        let url = format!("http://{}/display", self.ip.trim());
+                        let _ = Command::new("xdg-open").arg(&url).spawn();
+                    }
+                    ui.label(format!(
+                        "Di TV/monitor buka browser ke: http://{}/display",
+                        self.ip.trim()
+                    ));
+                });
                 ui.add_space(12.0);
                 if self.status.ok {
                     let s = &self.status;
@@ -1063,6 +1136,101 @@ impl eframe::App for App {
                 ));
                 ui.weak("Preview asli dari board tampil di log hasil (MQTTPREVIEW ...). Publish butuh WiFi board sudah konek ke internet/LAN broker.");
                 ui.add_space(8.0);
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("✈️ Telegram — alert push ke bot");
+                ui.weak("Buat bot via @BotFather (dapat token), chat ID dari @userinfobot atau getUpdates. Token jangan dibagikan ke siapa pun. Alert terkirim otomatis saat status berubah; board harus konek WiFi internet.");
+                ui.horizontal(|ui| {
+                    ui.label("Bot token:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_token).password(true).desired_width(320.0));
+                });
+                ui.weak("Placeholder: {panel} {status} {status_lama} {ip} {rssi} {uptime} {sensor.temp} {sensor.hum} {sensor.press} {no} {nc} {heap} {pin} {nilai} {ambang}");
+                ui.horizontal(|ui| {
+                    ui.label("Template status:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_status).desired_width(420.0).desired_rows(2));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template test:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_test).desired_width(420.0).desired_rows(2));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template GPIO/relay:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_gpio).desired_width(420.0).desired_rows(1));
+                    ui.label("Pin dipantau (-1=mati):");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_gpio_pin).desired_width(50.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Template sensor:");
+                    ui.add(egui::TextEdit::multiline(&mut self.tg_tpl_sensor).desired_width(420.0).desired_rows(1));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Sensor:");
+                    egui::ComboBox::from_id_salt("tg-sensor-bind")
+                        .selected_text(self.tg_sensor_bind.clone())
+                        .show_ui(ui, |ui| {
+                            for b in ["temp", "hum", "press"] {
+                                ui.selectable_value(&mut self.tg_sensor_bind, b.into(), b);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("tg-sensor-op")
+                        .selected_text(self.tg_sensor_op.clone())
+                        .show_ui(ui, |ui| {
+                            for op in [">", "<"] {
+                                ui.selectable_value(&mut self.tg_sensor_op, op.into(), op);
+                            }
+                        });
+                    ui.label("Ambang:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_sensor_val).desired_width(70.0));
+                    ui.weak("Alert sensor: hysteresis + cooldown 5 menit anti-spam.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Chat ID:");
+                    ui.add(egui::TextEdit::singleline(&mut self.tg_chat).desired_width(200.0));
+                    if ui.button("Simpan semua ke board").clicked() {
+                        if self.tg_token.trim().is_empty() || self.tg_chat.trim().is_empty() {
+                            self.tg_status = "Isi token dan chat ID dulu.".into();
+                        } else if self.live_usb {
+                            self.tg_status = "menyimpan semua via USB …".into();
+                            let esc = |t: &str| t.replace('\t', " ").replace('\n', "\\n");
+                            let cmd = format!("TGALL\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                self.tg_token.trim(), self.tg_chat.trim(),
+                                esc(&self.tg_tpl_status), esc(&self.tg_tpl_test),
+                                esc(&self.tg_tpl_gpio), esc(&self.tg_tpl_sensor),
+                                self.tg_gpio_pin.trim(), self.tg_sensor_bind,
+                                self.tg_sensor_op, self.tg_sensor_val.trim());
+                            self.serial_cmd(cmd, 3);
+                        } else {
+                            self.tg_status = "menyimpan semua via WiFi …".into();
+                            let body = format!("token={}&chat_id={}&tpl_status={}&tpl_test={}&tpl_gpio={}&tpl_sensor={}&gpio_pin={}&sensor_bind={}&sensor_op={}&sensor_val={}",
+                                urlencode(self.tg_token.trim()), urlencode(self.tg_chat.trim()),
+                                urlencode(&self.tg_tpl_status), urlencode(&self.tg_tpl_test),
+                                urlencode(&self.tg_tpl_gpio), urlencode(&self.tg_tpl_sensor),
+                                urlencode(self.tg_gpio_pin.trim()), urlencode(&self.tg_sensor_bind),
+                                urlencode(&self.tg_sensor_op), urlencode(self.tg_sensor_val.trim()));
+                            self.http_req("POST", "/api/telegram", body);
+                        }
+                    }
+                    if ui.add(egui::Button::new("🔔 Kirim pesan test dari ESP32").min_size(egui::vec2(220.0, 32.0))).clicked() {
+                        self.tg_status = "mengirim pesan test …".into();
+                        if self.live_usb {
+                            self.serial_cmd("TGTEST".into(), 15);
+                        } else {
+                            self.http_req("POST", "/api/telegram/test", String::new());
+                        }
+                    }
+                    if ui.button("Cek status").clicked() {
+                        if self.live_usb {
+                            self.serial_cmd("TGSTATUS".into(), 3);
+                        } else {
+                            self.http_req("GET", "/api/telegram", String::new());
+                        }
+                    }
+                });
+                if !self.tg_status.is_empty() {
+                    ui.monospace(&self.tg_status);
+                }
+                ui.weak("Hasil tampil di log hasil di atas (TELEGRAM_SAVED / TGTEST_OK / TGTEST_FAIL …). Mode koneksi mengikuti pilihan USB/WiFi di atas.");
                 ui.weak("Contoh: LED/resistor di GPIO4 -> OUTPUT -> ON/OFF. Button ke GND -> INPUT_PULLUP -> Baca digital (ditekan=0). Potensio di pin ADC1 -> Baca analog.");
                 });
             }
