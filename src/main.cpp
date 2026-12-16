@@ -145,6 +145,8 @@ static String configPage() {
 // di LittleFS, dirender ulang tiap 2 detik / saat status berubah.
 // Bind tersedia: spd.status, spd.no, spd.nc, time.hhmm, board.temp,
 // board.heap, wifi.ip, wifi.rssi
+static bool gpioAllowed(int pin);
+static String mqttPublishTo(const String& topic, const String& payload);
 #ifdef WITH_LCD
 #include <TFT_eSPI.h>
 #include <ArduinoJson.h>
@@ -155,6 +157,7 @@ static String configPage() {
 static TFT_eSPI tft = TFT_eSPI();
 static String layoutJson;
 static bool blOn = true;
+static int layoutScreenIdx = 0;  // screen aktif (layout v2 multi-screen)
 static const int PIN_BL = 48;
 
 static const char DEFAULT_LAYOUT[] PROGMEM = R"JSON(
@@ -211,6 +214,50 @@ static uint16_t statusColor565() {
   return TFT_MAGENTA;
 }
 
+// Layout v2: {"version":2,"theme":..,"screens":[{"id","name","widgets":[...]}],
+// "automations":[...]}. v1 {"widgets":[...]} = satu screen (kompatibel mundur).
+static int layoutScreenCount(JsonDocument& doc) {
+  JsonArray screens = doc["screens"].as<JsonArray>();
+  if (!screens.isNull() && screens.size() > 0) return (int)screens.size();
+  return 1;
+}
+static JsonArray layoutCurrentWidgets(JsonDocument& doc) {
+  JsonArray screens = doc["screens"].as<JsonArray>();
+  if (!screens.isNull() && screens.size() > 0) {
+    if (layoutScreenIdx < 0) layoutScreenIdx = 0;
+    if (layoutScreenIdx >= (int)screens.size())
+      layoutScreenIdx = (int)screens.size() - 1;
+    return screens[layoutScreenIdx]["widgets"].as<JsonArray>();
+  }
+  layoutScreenIdx = 0;
+  return doc["widgets"].as<JsonArray>();
+}
+static bool layoutWidgetsValid(JsonArray widgets, String& err) {
+  if (widgets.isNull()) { err = "widgets bukan array"; return false; }
+  if (widgets.size() > 64) { err = "widget > 64 per screen"; return false; }
+  for (JsonObject w : widgets) {
+    int x = w["x"] | -1, y = w["y"] | -1, ww = w["w"] | 0, hh = w["h"] | 0;
+    if (x < 0 || y < 0 || ww <= 0 || hh <= 0 || x + ww > 320 || y + hh > 240) {
+      err = "widget di luar batas 320x240";
+      return false;
+    }
+  }
+  return true;
+}
+static bool layoutValid(JsonDocument& doc, String& err) {
+  if (!doc.is<JsonObject>()) { err = "root bukan object"; return false; }
+  JsonArray screens = doc["screens"].as<JsonArray>();
+  if (!screens.isNull()) {
+    if (screens.size() == 0 || screens.size() > 16) {
+      err = "screens harus 1..16"; return false;
+    }
+    for (JsonObject sc : screens)
+      if (!layoutWidgetsValid(sc["widgets"].as<JsonArray>(), err)) return false;
+    return true;
+  }
+  return layoutWidgetsValid(doc["widgets"].as<JsonArray>(), err);
+}
+
 static void renderLayout() {
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) {
@@ -225,7 +272,7 @@ static void renderLayout() {
   uint16_t fg = theme == "light" ? TFT_BLACK : TFT_WHITE;
   uint16_t accent = 0x2D7F;
   tft.fillScreen(bg);
-  for (JsonObject w : doc["widgets"].as<JsonArray>()) {
+  for (JsonObject w : layoutCurrentWidgets(doc)) {
     String type = w["type"] | "text";
     int x = w["x"] | 0, y = w["y"] | 0, ww = w["w"] | 100, hh = w["h"] | 40;
     String label = w["label"] | "";
@@ -292,7 +339,13 @@ static void lcdRoutes() {
       server.send(400, "text/plain", "JSON tidak valid");
       return;
     }
+    String err;
+    if (!layoutValid(doc, err)) {
+      server.send(400, "text/plain", "layout tidak valid: " + err);
+      return;
+    }
     layoutJson = body;
+    layoutScreenIdx = 0;
     if (LittleFS.begin(true)) {
       File f = LittleFS.open("/layout.json", "w");
       f.print(layoutJson);
@@ -331,20 +384,70 @@ static void lcdTouchPoll() {
   handleTouchTap(lx, ly);
 }
 
+static bool layoutGpioPinOk(int pin) {
+  if (!gpioAllowed(pin)) return false;
+  // pin LCD/touch + input SPD tidak boleh digerakkan dari layout
+  switch (pin) {
+    case 10: case 11: case 12: case 13: case 14: case 15:
+    case 17: case 18: case 21: case 48:
+      return false;
+  }
+  return true;
+}
+
 static void handleTouchTap(int lx, int ly) {
   addLog("touch " + String(lx) + "," + String(ly));
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) return;
-  for (JsonObject w : doc["widgets"].as<JsonArray>()) {
+  for (JsonObject w : layoutCurrentWidgets(doc)) {
     if (String(w["type"] | "") != "button") continue;
     int x = w["x"] | 0, y = w["y"] | 0, ww = w["w"] | 0, hh = w["h"] | 0;
-    if (lx >= x && lx < x + ww && ly >= y && ly < y + hh &&
-        w["action"]["backlight"].is<bool>()) {
+    if (!(lx >= x && lx < x + ww && ly >= y && ly < y + hh)) continue;
+    JsonObject a = w["action"].as<JsonObject>();
+    String act = a["action"] | "";
+    if (act.isEmpty() && a["backlight"].is<bool>() && a["backlight"].as<bool>())
+      act = "backlight.toggle";  // format legacy v1
+    if (act == "backlight.toggle") {
       blOn = !blOn;
       digitalWrite(PIN_BL, blOn ? HIGH : LOW);
       addLog(String("backlight ") + (blOn ? "nyala" : "mati"));
-      delay(300);  // debounce tap
+    } else if (act == "screen.next" || act == "screen.prev") {
+      int n = layoutScreenCount(doc);
+      layoutScreenIdx = (layoutScreenIdx + (act == "screen.next" ? 1 : n - 1)) % n;
+      addLog("screen -> " + String(layoutScreenIdx));
+      renderLayout();
+    } else if (act == "screen.goto") {
+      String target = a["target"] | "";
+      JsonArray screens = doc["screens"].as<JsonArray>();
+      bool found = false;
+      for (size_t i = 0; i < screens.size(); i++) {
+        if (String(screens[i]["id"] | "") == target) {
+          layoutScreenIdx = (int)i; found = true; break;
+        }
+      }
+      addLog(found ? "screen goto " + target : "screen goto tidak ketemu: " + target);
+      if (found) renderLayout();
+    } else if (act == "gpio.toggle" || act == "gpio.set") {
+      int pin = a["pin"] | -1;
+      if (!layoutGpioPinOk(pin)) {
+        addLog("gpio action ditolak pin " + String(pin));
+      } else {
+        pinMode(pin, OUTPUT);
+        int v = (act == "gpio.toggle") ? (digitalRead(pin) ? 0 : 1)
+                                        : ((a["value"] | 0) ? 1 : 0);
+        digitalWrite(pin, v ? HIGH : LOW);
+        addLog("gpio " + String(pin) + " -> " + String(v));
+      }
+    } else if (act == "mqtt.publish") {
+      String topic = a["topic"] | "espscope/button";
+      String payload = a["payload"] | "tap";
+      if (payload.length() > 120) payload = payload.substring(0, 120);
+      addLog(mqttPublishTo(topic, payload));
+    } else if (!act.isEmpty()) {
+      addLog("action tidak dikenal, diabaikan: " + act);
     }
+    delay(300);  // debounce tap
+    return;
   }
 }
 #endif  // WITH_LCD
@@ -442,6 +545,20 @@ static String mqttPublish() {
   bool ok = mqtt.publish(mqttTopic.c_str(), payload.c_str());
   mqtt.loop();
   return String(ok ? "OK MQTTPUB " : "ERR MQTTPUB gagal ") + mqttTopic + " " + payload;
+}
+
+static String mqttPublishTo(const String& topic, const String& payload) {
+  if (mqttBroker.isEmpty()) return "ERR broker belum diset (MQTT <broker> <port> <topic>)";
+  if (WiFi.status() != WL_CONNECTED) return "ERR WiFi belum konek";
+  mqtt.setServer(mqttBroker.c_str(), mqttPort);
+  String cid = "espscope-" + WiFi.macAddress();
+  cid.replace(":", "");
+  if (!mqtt.connected() && !mqtt.connect(cid.c_str()))
+    return "ERR MQTT connect gagal rc=" + String(mqtt.state());
+  String body = payload.isEmpty() ? mqttPayload() : payload;
+  bool ok = mqtt.publish(topic.c_str(), body.c_str());
+  mqtt.loop();
+  return String(ok ? "OK MQTTPUB " : "ERR MQTTPUB gagal ") + topic + " " + body;
 }
 
 // ================= Kontrol GPIO langsung =================

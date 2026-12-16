@@ -51,16 +51,150 @@ struct LayoutWidget {
     label: String,
     bind: String,
     x: f32, y: f32, w: f32, h: f32,
+    action: String,        // "" | backlight.toggle | screen.next | screen.prev
+                           // | screen.goto | gpio.toggle | gpio.set | mqtt.publish
+    action_target: String, // screen id (goto) / topic (mqtt.publish)
+    action_pin: i32,       // gpio.toggle / gpio.set
+    action_value: i32,     // gpio.set 0/1
+    min: f32, max: f32,    // gauge
+}
+fn lw(kind: &str, label: &str, bind: &str, x: f32, y: f32, w: f32, h: f32) -> LayoutWidget {
+    LayoutWidget {
+        kind: kind.into(), label: label.into(), bind: bind.into(),
+        x, y, w, h,
+        action: String::new(), action_target: String::new(),
+        action_pin: 4, action_value: 1, min: 0.0, max: 100.0,
+    }
 }
 fn default_layout() -> Vec<LayoutWidget> {
     vec![
-        LayoutWidget { kind:"text".into(), label:"ESPScope".into(), bind:"".into(), x:10.0, y:8.0, w:300.0, h:28.0 },
-        LayoutWidget { kind:"value".into(), label:"Status".into(), bind:"spd.status".into(), x:10.0, y:44.0, w:300.0, h:64.0 },
-        LayoutWidget { kind:"value".into(), label:"Suhu".into(), bind:"sensor.temp".into(), x:10.0, y:118.0, w:145.0, h:52.0 },
-        LayoutWidget { kind:"value".into(), label:"Kelembaban".into(), bind:"sensor.hum".into(), x:165.0, y:118.0, w:145.0, h:52.0 },
-        LayoutWidget { kind:"clock".into(), label:"".into(), bind:"time.hhmm".into(), x:10.0, y:180.0, w:145.0, h:48.0 },
-        LayoutWidget { kind:"value".into(), label:"IP".into(), bind:"wifi.ip".into(), x:165.0, y:180.0, w:145.0, h:48.0 },
+        lw("text", "ESPScope", "", 10.0, 8.0, 300.0, 28.0),
+        lw("value", "Status", "spd.status", 10.0, 44.0, 300.0, 64.0),
+        lw("value", "Suhu", "sensor.temp", 10.0, 118.0, 145.0, 52.0),
+        lw("value", "Kelembaban", "sensor.hum", 165.0, 118.0, 145.0, 52.0),
+        lw("clock", "", "time.hhmm", 10.0, 180.0, 145.0, 48.0),
+        lw("value", "IP", "wifi.ip", 165.0, 180.0, 145.0, 48.0),
     ]
+}
+// Template v2 (dari templates-v2.json): (nama template, nama screen, widgets)
+fn layout_templates() -> Vec<(&'static str, &'static str, Vec<LayoutWidget>)> {
+    let mut sensor = vec![
+        lw("text", "Sensor", "", 10.0, 8.0, 200.0, 28.0),
+        lw("clock", "", "time.hhmm", 220.0, 8.0, 90.0, 28.0),
+        lw("gauge", "Suhu", "sensor.temp", 10.0, 44.0, 145.0, 76.0),
+        lw("gauge", "Kelembaban", "sensor.hum", 165.0, 44.0, 145.0, 76.0),
+        lw("value", "Tekanan", "sensor.press", 10.0, 130.0, 145.0, 52.0),
+        lw("gauge", "WiFi", "wifi.rssi", 165.0, 130.0, 145.0, 52.0),
+        lw("button", "Backlight", "", 10.0, 192.0, 145.0, 40.0),
+        lw("value", "IP", "wifi.ip", 165.0, 192.0, 145.0, 40.0),
+    ];
+    sensor[2].max = 50.0;
+    sensor[5].min = -90.0; sensor[5].max = -30.0;
+    sensor[6].action = "backlight.toggle".into();
+    let mut jam = vec![
+        lw("clock", "", "time.hhmm", 10.0, 30.0, 300.0, 90.0),
+        lw("value", "IP", "wifi.ip", 10.0, 135.0, 145.0, 52.0),
+        lw("value", "Sinyal", "wifi.rssi", 165.0, 135.0, 145.0, 52.0),
+        lw("button", "Backlight", "", 10.0, 197.0, 300.0, 36.0),
+    ];
+    jam[3].action = "backlight.toggle".into();
+    let mut board = vec![
+        lw("text", "ESP32-S3", "", 10.0, 8.0, 300.0, 28.0),
+        lw("gauge", "Heap bebas", "board.heap", 10.0, 44.0, 300.0, 64.0),
+        lw("gauge", "Suhu chip", "board.temp", 10.0, 118.0, 145.0, 64.0),
+        lw("gauge", "WiFi", "wifi.rssi", 165.0, 118.0, 145.0, 64.0),
+        lw("value", "IP", "wifi.ip", 10.0, 192.0, 300.0, 40.0),
+    ];
+    board[3].min = -90.0; board[3].max = -30.0;
+    vec![
+        ("SPD Monitor", "Utama", vec![
+            lw("text", "SPD Monitor", "", 10.0, 8.0, 300.0, 28.0),
+            lw("value", "Status SPD", "spd.status", 10.0, 44.0, 300.0, 64.0),
+            lw("value", "Kontak NO", "spd.no", 10.0, 118.0, 145.0, 52.0),
+            lw("value", "Kontak NC", "spd.nc", 165.0, 118.0, 145.0, 52.0),
+            lw("clock", "", "time.hhmm", 10.0, 180.0, 145.0, 48.0),
+            lw("value", "IP", "wifi.ip", 165.0, 180.0, 145.0, 48.0),
+        ]),
+        ("Dashboard Sensor", "Sensor", sensor),
+        ("Jam + WiFi", "Jam", jam),
+        ("Kesehatan Board", "Board", board),
+    ]
+}
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+// Jepit semua widget ke batas 320x240; kembalikan jumlah yang diperbaiki.
+fn clamp_layout(screens: &mut [Vec<LayoutWidget>]) -> usize {
+    let mut fixed = 0;
+    for sc in screens.iter_mut() {
+        for w in sc.iter_mut() {
+            let (ox, oy, ow, oh) = (w.x, w.y, w.w, w.h);
+            w.w = w.w.clamp(10.0, 320.0);
+            w.h = w.h.clamp(10.0, 240.0);
+            w.x = w.x.clamp(0.0, 320.0 - w.w);
+            w.y = w.y.clamp(0.0, 240.0 - w.h);
+            if (w.x, w.y, w.w, w.h) != (ox, oy, ow, oh) { fixed += 1; }
+        }
+    }
+    fixed
+}
+fn screen_id(name: &str, idx: usize) -> String {
+    let id: String = name.to_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let id = id.trim_matches('-').to_string();
+    if id.is_empty() { format!("screen-{}", idx + 1) } else { id }
+}
+fn build_layout_json(theme: &str, names: &[String], screens: &[Vec<LayoutWidget>]) -> String {
+    let screens_json: Vec<String> = screens.iter().enumerate().map(|(si, widgets)| {
+        let ws: Vec<String> = widgets.iter().map(|w| {
+            let mut s = format!(
+                "{{\"type\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\",\"bind\":\"{}\"",
+                json_escape(&w.kind), w.x as i32, w.y as i32, w.w as i32, w.h as i32,
+                json_escape(&w.label), json_escape(&w.bind)
+            );
+            if w.kind == "gauge" {
+                s += &format!(",\"min\":{},\"max\":{}", w.min, w.max);
+            }
+            if w.kind == "button" && !w.action.is_empty() {
+                s += &format!(",\"action\":{{\"action\":\"{}\"", json_escape(&w.action));
+                match w.action.as_str() {
+                    "screen.goto" => s += &format!(",\"target\":\"{}\"", json_escape(&w.action_target)),
+                    "gpio.toggle" => s += &format!(",\"pin\":{}", w.action_pin),
+                    "gpio.set" => s += &format!(",\"pin\":{},\"value\":{}", w.action_pin, w.action_value),
+                    "mqtt.publish" => s += &format!(
+                        ",\"topic\":\"{}\",\"payload\":\"tap\"",
+                        json_escape(if w.action_target.is_empty() { "espscope/button" } else { &w.action_target })
+                    ),
+                    _ => {}
+                }
+                s += "}";
+            }
+            s += "}";
+            s
+        }).collect();
+        format!(
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"widgets\":[{}]}}",
+            json_escape(&screen_id(&names[si], si)),
+            json_escape(&names[si]),
+            ws.join(",")
+        )
+    }).collect();
+    format!(
+        "{{\"version\":2,\"theme\":\"{}\",\"screens\":[{}],\"automations\":[]}}",
+        json_escape(theme), screens_json.join(",")
+    )
 }
 
 struct App {
@@ -101,7 +235,9 @@ struct App {
     mqtt_broker: String,
     mqtt_port: String,
     mqtt_topic: String,
-    layout_widgets: Vec<LayoutWidget>,
+    layout_screens: Vec<Vec<LayoutWidget>>,
+    layout_screen_names: Vec<String>,
+    layout_screen: usize,
     layout_sel: Option<usize>,
     layout_theme: String,
     layout_status: String,
@@ -149,7 +285,9 @@ impl App {
             mqtt_broker: "broker.hivemq.com".into(),
             mqtt_port: "1883".into(),
             mqtt_topic: "espscope/telemetry".into(),
-            layout_widgets: default_layout(),
+            layout_screens: vec![default_layout()],
+            layout_screen_names: vec!["Utama".into()],
+            layout_screen: 0,
             layout_sel: None,
             layout_theme: "dark".into(),
             layout_status: String::new(),
@@ -943,23 +1081,56 @@ impl eframe::App for App {
                         ("button", "Tombol", ""),
                     ] {
                         if ui.button(format!("+ {label}")).clicked() {
-                            self.layout_widgets.push(LayoutWidget {
-                                kind: kind.into(),
-                                label: label.into(),
-                                bind: bind.into(),
-                                x: 20.0, y: 20.0, w: 140.0, h: 52.0,
-                            });
-                            self.layout_sel = Some(self.layout_widgets.len() - 1);
+                            let mut nw = lw(kind, label, bind, 20.0, 20.0, 140.0, 52.0);
+                            if kind == "button" { nw.action = "backlight.toggle".into(); }
+                            self.layout_screens[self.layout_screen].push(nw);
+                            self.layout_sel = Some(self.layout_screens[self.layout_screen].len() - 1);
                         }
                     }
                     ui.separator();
                     ui.label("Tema:");
                     ui.selectable_value(&mut self.layout_theme, "dark".into(), "Dark");
                     ui.selectable_value(&mut self.layout_theme, "light".into(), "Light");
-                    if ui.button("Template bawaan").clicked() {
-                        self.layout_widgets = default_layout();
+                });
+                ui.horizontal(|ui| {
+                    ui.strong("Template:");
+                    for (tname, sname, widgets) in layout_templates() {
+                        if ui.button(tname).clicked() {
+                            self.layout_screens = vec![widgets];
+                            self.layout_screen_names = vec![sname.into()];
+                            self.layout_screen = 0;
+                            self.layout_sel = None;
+                            self.layout_status = format!("template {tname} dimuat");
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.strong("Screen:");
+                    for i in 0..self.layout_screens.len() {
+                        let name = self.layout_screen_names[i].clone();
+                        if ui.selectable_label(self.layout_screen == i, format!("{}: {name}", i + 1)).clicked() {
+                            self.layout_screen = i;
+                            self.layout_sel = None;
+                        }
+                    }
+                    if ui.button("+ Screen").clicked() {
+                        let n = self.layout_screens.len() + 1;
+                        self.layout_screens.push(vec![lw("text", &format!("Screen {n}"), "", 10.0, 8.0, 300.0, 28.0)]);
+                        self.layout_screen_names.push(format!("Screen {n}"));
+                        self.layout_screen = self.layout_screens.len() - 1;
                         self.layout_sel = None;
                     }
+                    if self.layout_screens.len() > 1 && ui.button("🗑 Screen ini").clicked() {
+                        self.layout_screens.remove(self.layout_screen);
+                        self.layout_screen_names.remove(self.layout_screen);
+                        if self.layout_screen >= self.layout_screens.len() {
+                            self.layout_screen = self.layout_screens.len() - 1;
+                        }
+                        self.layout_sel = None;
+                    }
+                    ui.label("Nama:");
+                    let cur = self.layout_screen;
+                    ui.add(egui::TextEdit::singleline(&mut self.layout_screen_names[cur]).desired_width(120.0));
                 });
                 ui.add_space(8.0);
                 // kanvas 320x240 skala 1.7
@@ -980,20 +1151,20 @@ impl eframe::App for App {
                     let lx = (pos.x - rect.left()) / scale;
                     let ly = (pos.y - rect.top()) / scale;
                     if resp.clicked() {
-                        self.layout_sel = self.layout_widgets.iter().rposition(|w| {
+                        self.layout_sel = self.layout_screens[self.layout_screen].iter().rposition(|w| {
                             lx >= w.x && lx <= w.x + w.w && ly >= w.y && ly <= w.y + w.h
                         });
                     }
                     if resp.dragged() {
                         if let Some(i) = self.layout_sel {
                             let d = resp.drag_delta() / scale;
-                            let w = &mut self.layout_widgets[i];
+                            let w = &mut self.layout_screens[self.layout_screen][i];
                             w.x = (w.x + d.x).clamp(0.0, 320.0 - w.w);
                             w.y = (w.y + d.y).clamp(0.0, 240.0 - w.h);
                         }
                     }
                 }
-                for (i, w) in self.layout_widgets.iter().enumerate() {
+                for (i, w) in self.layout_screens[self.layout_screen].iter().enumerate() {
                     let wr = egui::Rect::from_min_size(
                         egui::pos2(rect.left() + w.x * scale, rect.top() + w.y * scale),
                         egui::vec2(w.w * scale, w.h * scale),
@@ -1050,26 +1221,26 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 // properti widget terpilih
                 if let Some(i) = self.layout_sel {
-                    if i < self.layout_widgets.len() {
-                        ui.strong(format!("Widget terpilih: {} ({})", self.layout_widgets[i].label, self.layout_widgets[i].kind));
+                    if i < self.layout_screens[self.layout_screen].len() {
+                        ui.strong(format!("Widget terpilih: {} ({})", self.layout_screens[self.layout_screen][i].label, self.layout_screens[self.layout_screen][i].kind));
                         ui.horizontal(|ui| {
                             ui.label("Label:");
-                            ui.add(egui::TextEdit::singleline(&mut self.layout_widgets[i].label).desired_width(160.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.layout_screens[self.layout_screen][i].label).desired_width(160.0));
                             ui.label("Binding data:");
                             egui::ComboBox::from_id_salt("bind")
-                                .selected_text(if self.layout_widgets[i].bind.is_empty() { "(teks tetap)".to_string() } else { self.layout_widgets[i].bind.clone() })
+                                .selected_text(if self.layout_screens[self.layout_screen][i].bind.is_empty() { "(teks tetap)".to_string() } else { self.layout_screens[self.layout_screen][i].bind.clone() })
                                 .show_ui(ui, |ui| {
                                     for b in ["", "spd.status", "spd.no", "spd.nc", "sensor.temp", "sensor.hum", "sensor.press", "time.hhmm", "wifi.ip", "wifi.rssi", "board.temp", "board.heap"] {
-                                        ui.selectable_value(&mut self.layout_widgets[i].bind, b.into(), if b.is_empty() { "(teks tetap)" } else { b });
+                                        ui.selectable_value(&mut self.layout_screens[self.layout_screen][i].bind, b.into(), if b.is_empty() { "(teks tetap)" } else { b });
                                     }
                                 });
                             if ui.button("🗑 Hapus widget").clicked() {
-                                self.layout_widgets.remove(i);
+                                self.layout_screens[self.layout_screen].remove(i);
                                 self.layout_sel = None;
                             }
                         });
                         if self.layout_sel.is_some() {
-                            let w = &mut self.layout_widgets[i];
+                            let w = &mut self.layout_screens[self.layout_screen][i];
                             ui.horizontal(|ui| {
                                 ui.label("X"); ui.add(egui::Slider::new(&mut w.x, 0.0..=300.0));
                                 ui.label("Y"); ui.add(egui::Slider::new(&mut w.y, 0.0..=220.0));
@@ -1078,6 +1249,49 @@ impl eframe::App for App {
                                 ui.label("Lebar"); ui.add(egui::Slider::new(&mut w.w, 40.0..=320.0));
                                 ui.label("Tinggi"); ui.add(egui::Slider::new(&mut w.h, 24.0..=240.0));
                             });
+                            if w.kind == "gauge" {
+                                ui.horizontal(|ui| {
+                                    ui.label("Gauge min:");
+                                    ui.add(egui::DragValue::new(&mut w.min).speed(1.0));
+                                    ui.label("max:");
+                                    ui.add(egui::DragValue::new(&mut w.max).speed(1.0));
+                                });
+                            }
+                            if w.kind == "button" {
+                                ui.horizontal(|ui| {
+                                    ui.label("Aksi tap:");
+                                    egui::ComboBox::from_id_salt("action")
+                                        .selected_text(if w.action.is_empty() { "(tidak ada)".to_string() } else { w.action.clone() })
+                                        .show_ui(ui, |ui| {
+                                            for a in ["", "backlight.toggle", "screen.next", "screen.prev", "screen.goto", "gpio.toggle", "gpio.set", "mqtt.publish"] {
+                                                ui.selectable_value(&mut w.action, a.into(), if a.is_empty() { "(tidak ada)" } else { a });
+                                            }
+                                        });
+                                    match w.action.as_str() {
+                                        "screen.goto" => {
+                                            ui.label("ke screen id:");
+                                            ui.add(egui::TextEdit::singleline(&mut w.action_target).desired_width(110.0));
+                                        }
+                                        "gpio.toggle" => {
+                                            ui.label("GPIO:");
+                                            ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                        }
+                                        "gpio.set" => {
+                                            ui.label("GPIO:");
+                                            ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                            ui.label("nilai:");
+                                            ui.selectable_value(&mut w.action_value, 1, "1");
+                                            ui.selectable_value(&mut w.action_value, 0, "0");
+                                        }
+                                        "mqtt.publish" => {
+                                            ui.label("topic:");
+                                            ui.add(egui::TextEdit::singleline(&mut w.action_target).desired_width(160.0));
+                                        }
+                                        _ => {}
+                                    }
+                                });
+                                ui.weak("GPIO LCD/touch (10,11,12,13,14,15,21,48) dan input 17/18 ditolak firmware.");
+                            }
                         }
                     }
                 } else {
@@ -1088,18 +1302,11 @@ impl eframe::App for App {
                     ui.label("IP board:");
                     ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
                     if ui.add(egui::Button::new("📤 Kirim layout ke board").min_size(egui::vec2(200.0, 34.0))).clicked() {
-                        let widgets: Vec<String> = self.layout_widgets.iter().map(|w| {
-                            format!(
-                                "{{\"type\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\",\"bind\":\"{}\"{}}}",
-                                w.kind, w.x as i32, w.y as i32, w.w as i32, w.h as i32,
-                                w.label.replace('"', "'"), w.bind,
-                                if w.kind == "gauge" { ",\"min\":0,\"max\":100" } else { "" }
-                            )
-                        }).collect();
-                        let json = format!(
-                            "{{\"device\":\"esp32s3-lcd\",\"screen\":\"ESPScope\",\"theme\":\"{}\",\"widgets\":[{}]}}",
-                            self.layout_theme, widgets.join(",")
-                        );
+                        let fixed = clamp_layout(&mut self.layout_screens);
+                        let json = build_layout_json(&self.layout_theme, &self.layout_screen_names, &self.layout_screens);
+                        if fixed > 0 {
+                            self.layout_status = format!("{fixed} widget dijepit ke batas 320x240 sebelum kirim");
+                        }
                         let ip = self.ip.clone();
                         let tx = self.tx.clone();
                         self.layout_status = format!("mengirim layout {} byte ke {ip} …", json.len());
@@ -1125,11 +1332,11 @@ impl eframe::App for App {
                         });
                     }
                     if ui.button("💾 Simpan layout.json").clicked() {
-                        let widgets: Vec<String> = self.layout_widgets.iter().map(|w| {
-                            format!("{{\"type\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"label\":\"{}\",\"bind\":\"{}\"}}",
-                                w.kind, w.x as i32, w.y as i32, w.w as i32, w.h as i32, w.label.replace('"', "'"), w.bind)
-                        }).collect();
-                        let json = format!("{{\"theme\":\"{}\",\"widgets\":[{}]}}", self.layout_theme, widgets.join(","));
+                        let fixed = clamp_layout(&mut self.layout_screens);
+                        let json = build_layout_json(&self.layout_theme, &self.layout_screen_names, &self.layout_screens);
+                        if fixed > 0 {
+                            self.layout_status = format!("{fixed} widget dijepit ke batas 320x240 sebelum simpan");
+                        }
                         let path = format!("{}/layout.json", self.project_dir);
                         match std::fs::write(&path, json) {
                             Ok(_) => self.layout_status = format!("tersimpan di {path}"),
