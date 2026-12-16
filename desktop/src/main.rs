@@ -35,6 +35,7 @@ enum Msg {
     ProvDone(String),
     LayoutPoll(Status),
     LayoutLiveResult(i32, Option<bool>, String),
+    IpDetected(Option<(String, String)>, bool), // (ip, sumber), force
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -292,6 +293,9 @@ fn urlencode(s: &str) -> String {
 struct App {
     tab: Tab,
     ip: String,
+    ip_source: String, // (dari USB)/(mDNS)/(terakhir)/(default)
+    ip_dirty: bool,    // user edit manual -> auto-detect tidak menimpa
+    ip_detecting: bool,
     polling: Arc<AtomicBool>,
     status: Status,
     rx: mpsc::Receiver<Msg>,
@@ -357,7 +361,10 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ashadebi".into());
         let mut app = App {
             tab: Tab::Monitor,
-            ip: "192.168.4.1".into(),
+            ip: load_last_ip().unwrap_or_else(|| "192.168.4.1".into()),
+            ip_source: if load_last_ip().is_some() { "(terakhir)".into() } else { "(default)".into() },
+            ip_dirty: false,
+            ip_detecting: false,
             polling: Arc::new(AtomicBool::new(false)),
             status: Status::default(),
             rx,
@@ -417,9 +424,35 @@ impl App {
             layout_live_msg: String::new(),
         };
         app.refresh_ports();
+        app.start_ip_detect(false); // auto-detect IP board di background
         app
     }
 
+
+
+    fn start_ip_detect(&mut self, force: bool) {
+        if self.ip_detecting { return; }
+        self.ip_detecting = true;
+        let tx = self.tx.clone();
+        let port = self.port.clone();
+        std::thread::spawn(move || {
+            let found = detect_board_ip(&port);
+            let _ = tx.send(Msg::IpDetected(found, force));
+        });
+    }
+
+    // Field IP bersama + sumber + tombol deteksi (Monitor/Live/Editor/Alert)
+    fn ip_field(&mut self, ui: &mut egui::Ui, width: f32) {
+        if ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(width)).changed() {
+            self.ip_dirty = true;
+            self.ip_source = "(manual)".into();
+        }
+        ui.weak(&self.ip_source);
+        let label = if self.ip_detecting { "mendeteksi…" } else { "🔍 Deteksi IP board" };
+        if ui.add_enabled(!self.ip_detecting, egui::Button::new(label)).clicked() {
+            self.start_ip_detect(true);
+        }
+    }
 
     fn texture(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
         if let Some(t) = self.textures.get(name) {
@@ -730,6 +763,85 @@ fn json_num(j: &str, key: &str) -> i64 {
     0
 }
 
+
+// ---- Auto-detect IP board: USB serial -> mDNS -> terakhir -> default ----
+fn last_ip_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ashadebi".into());
+    std::path::PathBuf::from(home).join(".config/espscope/last_ip")
+}
+fn load_last_ip() -> Option<String> {
+    let v = std::fs::read_to_string(last_ip_path()).ok()?;
+    let v = v.trim().to_string();
+    if v.parse::<std::net::Ipv4Addr>().is_ok() { Some(v) } else { None }
+}
+fn save_last_ip(ip: &str) {
+    if ip.parse::<std::net::Ipv4Addr>().is_err() { return; }
+    let path = last_ip_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, ip);
+}
+
+fn detect_ip_serial(port: &str) -> Option<String> {
+    let mut ports: Vec<String> = Vec::new();
+    if !port.is_empty() { ports.push(port.to_string()); }
+    if let Ok(rd) = std::fs::read_dir("/dev") {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("ttyACM") || n.starts_with("ttyUSB") {
+                let p = format!("/dev/{n}");
+                if !ports.contains(&p) { ports.push(p); }
+            }
+        }
+    }
+    ports.sort();
+    for p in ports {
+        let Ok(mut sp) = serialport::new(&p, 115200)
+            .timeout(Duration::from_millis(400)).open() else { continue };
+        std::thread::sleep(Duration::from_millis(300));
+        if sp.write_all(b"STATUS\n").is_err() { continue; }
+        let _ = sp.flush();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut acc = String::new();
+        let mut buf = [0u8; 1024];
+        while std::time::Instant::now() < deadline {
+            match sp.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.contains("\"ip\"") {
+                        let ip = json_str(&acc, "ip");
+                        if ip.parse::<std::net::Ipv4Addr>().is_ok() { return Some(ip); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn detect_board_ip(port: &str) -> Option<(String, String)> {
+    // 1) USB serial STATUS
+    if let Some(ip) = detect_ip_serial(port) {
+        let label = if ip == "192.168.4.1" { "(dari USB · AP)" } else { "(dari USB)" };
+        return Some((ip, label.into()));
+    }
+    // 2) mDNS espscope.local (resolusi sistem/avahi), verifikasi /api/status
+    if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&"espscope.local:80") {
+        if let Some(sa) = addrs.next() {
+            let ip = sa.ip().to_string();
+            let st = fetch_status(&ip);
+            if st.ok && !st.panel.is_empty() {
+                return Some((ip, "(mDNS)".into()));
+            }
+        }
+    }
+    // 3) IP terakhir yang berhasil
+    if let Some(ip) = load_last_ip() {
+        return Some((ip, "(terakhir)".into()));
+    }
+    None // caller tetap pakai default 192.168.4.1 (fallback)
+}
+
 fn fetch_status(ip: &str) -> Status {
     let mut st = Status::default();
     let addr = format!("{ip}:80");
@@ -924,7 +1036,32 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Status(s) => self.status = s,
+                Msg::Status(s) => {
+                    if s.ok && !s.ip.is_empty() {
+                        save_last_ip(&s.ip);
+                        if !self.ip_dirty && self.ip != s.ip {
+                            self.ip = s.ip.clone();
+                            self.ip_source = "(dari board)".into();
+                        }
+                    }
+                    self.status = s;
+                }
+                Msg::IpDetected(found, force) => {
+                    self.ip_detecting = false;
+                    match found {
+                        Some((ip, source)) => {
+                            if force || !self.ip_dirty {
+                                self.ip = ip.clone();
+                                self.ip_source = source.clone();
+                                self.ip_dirty = false;
+                                save_last_ip(&ip);
+                                self.push_log(format!("IP board terdeteksi: {ip} {source}"));
+                            }
+                        }
+                        None => self.push_log(
+                            "IP board tidak terdeteksi (USB/mDNS/terakhir) — pakai nilai sekarang/default 192.168.4.1.".into()),
+                    }
+                }
                 Msg::Log(l) => self.push_log(l),
                 Msg::ApList(aps) => {
                     self.prov_status = format!("{} jaringan WiFi ketemu, pilih SSID di bawah.", aps.len());
@@ -1001,7 +1138,7 @@ impl eframe::App for App {
             Tab::Monitor => {
                 ui.horizontal(|ui| {
                     ui.label("IP ESP32:");
-                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    self.ip_field(ui, 140.0);
                     let label = if self.polling.load(Ordering::Relaxed) {
                         "Berhenti"
                     } else {
@@ -1010,7 +1147,6 @@ impl eframe::App for App {
                     if ui.button(label).clicked() {
                         self.start_polling();
                     }
-                    ui.label("(AP bawaan: 192.168.4.1)");
                 });
                 ui.horizontal(|ui| {
                     if ui.button("🖥 Buka Display Mode (TV/HDMI)").clicked() {
@@ -1082,7 +1218,7 @@ impl eframe::App for App {
                         }
                     } else {
                         ui.label("IP ESP32:");
-                        ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                        self.ip_field(ui, 140.0);
                     }
                     if ui.button("PING board").clicked() {
                         self.live_cmd("PING".into(), "pin=4&mode=in".into());
@@ -1292,7 +1428,7 @@ impl eframe::App for App {
                         } else { String::new() };
                     }
                     ui.label("IP board:");
-                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(130.0));
+                    self.ip_field(ui, 130.0);
                     if self.layout_live {
                         if self.layout_live_connected {
                             ui.colored_label(egui::Color32::from_rgb(74, 222, 128), "● terhubung");
@@ -1716,7 +1852,7 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label("IP board:");
-                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                    self.ip_field(ui, 140.0);
                     if ui.add(egui::Button::new("📤 Kirim layout ke board").min_size(egui::vec2(200.0, 34.0))).clicked() {
                         let fixed = clamp_layout(&mut self.layout_screens);
                         let json = build_layout_json(&self.layout_theme, &self.layout_bg, &self.layout_screen_names, &self.layout_screens);
@@ -2430,7 +2566,7 @@ impl eframe::App for App {
                         }
                     } else {
                         ui.label("IP ESP32:");
-                        ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(140.0));
+                        self.ip_field(ui, 140.0);
                     }
                 });
                 ui.add_space(12.0);

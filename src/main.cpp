@@ -16,10 +16,29 @@
 #include <Wire.h>
 #include <Adafruit_BME280.h>
 #include <PubSubClient.h>
+#include <ESPmDNS.h>
 
 static const int PIN_NO = 18;
 static const int PIN_NC = 17;  // GPIO19/20 dipakai USB native S3
 static const char* AP_SSID = "SPD-Monitor";
+
+// mDNS: board bisa dijangkau sebagai espscope.local (GUI auto-detect IP)
+static bool mdnsStarted = false;
+static String mdnsIp;
+static void startMdns(const String& panelName, const String& st) {
+  String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString()
+                                            : WiFi.softAPIP().toString();
+  if (mdnsStarted && ip == mdnsIp) return;
+  if (mdnsStarted) MDNS.end();
+  if (MDNS.begin("espscope")) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addServiceTxt("http", "tcp", "panel", panelName.c_str());
+    MDNS.addServiceTxt("http", "tcp", "status", st.c_str());
+    MDNS.addServiceTxt("http", "tcp", "app", "ESPScope");
+    mdnsStarted = true;
+    mdnsIp = ip;
+  }
+}
 
 WebServer server(80);
 HTTPUpdateServer updater;
@@ -1212,10 +1231,14 @@ static void serialProvisionPoll() {
       if (line.isEmpty()) continue;
       if (line == "PING") {
         Serial.printf("PONG {\"chip\":\"ESP32-S3\",\"flash_mb\":%u,\"psram\":%s,"
-                      "\"mac\":\"%s\",\"status\":\"%s\"}\n",
+                      "\"mac\":\"%s\",\"status\":\"%s\",\"ip\":\"%s\","
+                      "\"mdns\":\"espscope.local\"}\n",
                       (unsigned)(ESP.getFlashChipSize() / 1048576),
                       psramFound() ? "true" : "false",
-                      WiFi.macAddress().c_str(), state.c_str());
+                      WiFi.macAddress().c_str(), state.c_str(),
+                      (WiFi.status() == WL_CONNECTED ? WiFi.localIP()
+                                                     : WiFi.softAPIP())
+                          .toString().c_str());
       } else if (line == "SCAN") {
         int n = WiFi.scanNetworks();
         Serial.printf("SCAN_BEGIN %d\n", n);
@@ -1354,6 +1377,7 @@ void setup() {
   WiFi.softAP(AP_SSID);
   if (!cfgSsid.isEmpty()) WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
   addLog("AP " + String(AP_SSID) + " di " + WiFi.softAPIP().toString());
+  startMdns(cfgName, state);  // AP mode; di-refresh saat STA konek (loop)
 
   server.on("/", []() { server.send_P(200, "text/html", PAGE); });
   server.on("/display", []() { server.send_P(200, "text/html", DISPLAY_PAGE); });
@@ -1470,6 +1494,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  startMdns(cfgName, state);  // no-op bila IP tidak berubah; jalan saat STA dapat IP
   serialProvisionPoll();
 #ifdef WITH_LCD
   static uint32_t lastLcd = 0;
