@@ -24,6 +24,7 @@ struct Status {
     rssi: i64,
     ok: bool,
     err: String,
+    gpio: Vec<(i32, bool)>,
 }
 
 enum Msg {
@@ -32,6 +33,8 @@ enum Msg {
     FlashDone(bool),
     ApList(Vec<(String, i32)>),
     ProvDone(String),
+    LayoutPoll(Status),
+    LayoutLiveResult(i32, Option<bool>, String),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -149,6 +152,40 @@ fn color_field(ui: &mut egui::Ui, label: &str, field: &mut String, fallback: egu
     } else if ui.small_button("reset").clicked() {
         field.clear();
     }
+}
+// GPIO aman untuk saklar/relay: tanpa USB 19/20, UART 43/44, flash/PSRAM
+// 26-32, LCD/touch 10,11,12,13,14,15,21,48, input SPD 17/18, BOOT 0.
+const SAFE_GPIOS: &[(i32, &str)] = &[
+    (1, "ADC1"), (2, "ADC1"), (3, "strapping/JTAG — hati-hati"),
+    (4, "umum relay/LED"), (5, "umum relay/LED"), (6, ""), (7, "touch IRQ opsional"),
+    (8, "I2C SDA"), (9, "I2C SCL"), (16, ""), (22, ""), (23, ""), (24, ""),
+    (25, ""), (33, "PSRAM octal di varian R8 — hati-hati"),
+    (34, "PSRAM octal di varian R8 — hati-hati"),
+    (35, "PSRAM octal di varian R8 — hati-hati"),
+    (36, "PSRAM octal di varian R8 — hati-hati"),
+    (37, "PSRAM octal di varian R8 — hati-hati"),
+    (38, ""), (39, ""), (40, ""), (41, ""), (42, ""),
+    (45, "strapping — hati-hati"), (46, "strapping — hati-hati"), (47, ""),
+];
+fn gpio_label(pin: i32) -> String {
+    match SAFE_GPIOS.iter().find(|(p, _)| *p == pin) {
+        Some((_, note)) if !note.is_empty() => format!("GPIO{pin} — {note}"),
+        Some(_) => format!("GPIO{pin}"),
+        None => format!("GPIO{pin} (tidak aman — pilih ulang)"),
+    }
+}
+// Dropdown pin aman saja, supaya user tidak salah ketik nomor GPIO.
+fn pin_dropdown(ui: &mut egui::Ui, id: &str, pin: &mut i32) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(gpio_label(*pin))
+        .width(230.0)
+        .show_ui(ui, |ui| {
+            for (p, note) in SAFE_GPIOS {
+                let text = if note.is_empty() { format!("GPIO{p}") }
+                           else { format!("GPIO{p} — {note}") };
+                ui.selectable_value(pin, *p, text);
+            }
+        });
 }
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -308,6 +345,10 @@ struct App {
     layout_theme: String,
     layout_bg: String,  // warna latar layout "#RRGGBB"; kosong = ikut tema
     layout_status: String,
+    layout_live: bool,
+    layout_live_last: std::time::Instant,
+    layout_live_connected: bool,
+    layout_live_msg: String,
 }
 
 impl App {
@@ -370,6 +411,10 @@ impl App {
             layout_theme: "dark".into(),
             layout_bg: String::new(),
             layout_status: String::new(),
+            layout_live: false,
+            layout_live_last: std::time::Instant::now() - Duration::from_secs(10),
+            layout_live_connected: false,
+            layout_live_msg: String::new(),
         };
         app.refresh_ports();
         app
@@ -726,6 +771,18 @@ fn fetch_status(ip: &str) -> Status {
                 st.wifi = json_str(json, "wifi");
                 st.ip = json_str(json, "ip");
                 st.rssi = json_num(json, "rssi");
+                if let Some(g) = json.split("\"gpio\":{").nth(1) {
+                    if let Some(map) = g.split('}').next() {
+                        for pair in map.split(',') {
+                            let mut it = pair.split(':');
+                            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                if let Ok(pin) = k.trim().trim_matches('"').parse::<i32>() {
+                                    st.gpio.push((pin, v.trim() == "1"));
+                                }
+                            }
+                        }
+                    }
+                }
                 st.ok = true;
             } else {
                 st.err = "respon bukan SPD Monitor (cek IP / firmware)".into();
@@ -875,6 +932,42 @@ impl eframe::App for App {
                 }
                 Msg::ProvDone(line) => {
                     self.prov_status = line;
+                }
+                Msg::LayoutPoll(s) => {
+                    self.layout_live_connected = s.ok;
+                    if s.ok {
+                        for screen in self.layout_screens.iter_mut() {
+                            for w in screen.iter_mut() {
+                                if w.kind == "switch" {
+                                    if let Some((_, on)) = s.gpio.iter().find(|(p, _)| *p == w.action_pin) {
+                                        w.switch_on = *on;
+                                    }
+                                }
+                            }
+                        }
+                        if self.layout_live_msg.starts_with("tidak terhubung")
+                            || self.layout_live_msg.starts_with("alamat")
+                            || self.layout_live_msg.starts_with("respon") {
+                            self.layout_live_msg.clear();
+                        }
+                        self.status = s;
+                    } else if !s.err.is_empty() {
+                        self.layout_live_msg = s.err.clone();
+                    }
+                }
+                Msg::LayoutLiveResult(pin, state, msg) => {
+                    if let Some(on) = state {
+                        for screen in self.layout_screens.iter_mut() {
+                            for w in screen.iter_mut() {
+                                if w.kind == "switch" && w.action_pin == pin {
+                                    w.switch_on = on;
+                                }
+                            }
+                        }
+                        self.layout_live_connected = true;
+                    }
+                    self.layout_live_msg = msg;
+                    self.layout_live_last = std::time::Instant::now() - Duration::from_secs(10);
                 }
                 Msg::FlashDone(ok) => {
                     self.flashing = false;
@@ -1191,6 +1284,36 @@ impl eframe::App for App {
               egui::ScrollArea::vertical().id_salt("editor-page").auto_shrink([false,false]).show(ui, |ui| {
                 ui.heading("Layout Editor ala MicroGUI — LCD 320×240");
                 ui.label("Tambah widget, geser (drag) di kanvas, atur label/binding/ukuran, lalu kirim ke board. Firmware LCD menerima POST /layout dan menyimpannya.");
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.layout_live, "🔴 Kontrol langsung (live)").changed() {
+                        self.layout_live_last = std::time::Instant::now() - Duration::from_secs(10);
+                        self.layout_live_msg = if self.layout_live {
+                            "menghubungi board …".into()
+                        } else { String::new() };
+                    }
+                    ui.label("IP board:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(130.0));
+                    if self.layout_live {
+                        if self.layout_live_connected {
+                            ui.colored_label(egui::Color32::from_rgb(74, 222, 128), "● terhubung");
+                        } else {
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), "○ belum terhubung");
+                        }
+                    }
+                    if !self.layout_live_msg.is_empty() {
+                        ui.monospace(&self.layout_live_msg);
+                    }
+                });
+                ui.weak("Kontrol langsung: klik (bukan drag) switch/tombol GPIO di kanvas langsung menggerakkan relay board. Butuh board di WiFi yang sama + IP benar. Layout tidak perlu dikirim dulu untuk kontrol langsung; posisi switch mengikuti kondisi relay asli (poll 2 detik).");
+                // poll status board tiap 2 detik saat live
+                if self.layout_live && self.layout_live_last.elapsed() >= Duration::from_secs(2) {
+                    self.layout_live_last = std::time::Instant::now();
+                    let ip = self.ip.trim().to_string();
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::LayoutPoll(fetch_status(&ip)));
+                    });
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.strong("Tambah widget:");
@@ -1282,9 +1405,63 @@ impl eframe::App for App {
                         self.layout_sel = self.layout_screens[self.layout_screen].iter().rposition(|w| {
                             lx >= w.x && lx <= w.x + w.w && ly >= w.y && ly <= w.y + w.h
                         });
+                        // klik (tanpa drag) pada switch/tombol GPIO:
+                        // live = gerakkan relay asli, mati = preview saja
                         if let Some(i) = self.layout_sel {
-                            let w = &mut self.layout_screens[self.layout_screen][i];
-                            if w.kind == "switch" { w.switch_on = !w.switch_on; }
+                            let (kind, action, pin, value, label) = {
+                                let w = &self.layout_screens[self.layout_screen][i];
+                                (w.kind.clone(), w.action.clone(), w.action_pin,
+                                 w.action_value, w.label.clone())
+                            };
+                            let gpio_action = kind == "switch"
+                                || (kind == "button"
+                                    && (action == "gpio.toggle" || action == "gpio.set"));
+                            if gpio_action && self.layout_live {
+                                let query = if kind == "button" && action == "gpio.set" {
+                                    format!("pin={pin}&value={value}")
+                                } else {
+                                    format!("pin={pin}&mode=toggle")
+                                };
+                                let ip = self.ip.trim().to_string();
+                                let tx = self.tx.clone();
+                                self.layout_live_msg =
+                                    format!("mengirim {label} (GPIO{pin}) ke {ip} …");
+                                std::thread::spawn(move || {
+                                    let (state, msg) = match format!("{ip}:80")
+                                        .parse::<std::net::SocketAddr>() {
+                                        Ok(sa) => match TcpStream::connect_timeout(
+                                            &sa, Duration::from_secs(3)) {
+                                            Ok(mut st) => {
+                                                let _ = st.set_read_timeout(
+                                                    Some(Duration::from_secs(3)));
+                                                let req = format!(
+                                                    "GET /api/gpio?{query} HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
+                                                let _ = st.write_all(req.as_bytes());
+                                                let mut body = String::new();
+                                                let _ = st.read_to_string(&mut body);
+                                                let resp = body.split("\r\n\r\n").nth(1)
+                                                    .unwrap_or("").trim().to_string();
+                                                // "OK TOGGLE 4 1" / "OK WRITE 4 1"
+                                                let v = resp.split_whitespace().last()
+                                                    .and_then(|x| x.parse::<i32>().ok());
+                                                if resp.starts_with("OK") {
+                                                    (v.map(|x| x != 0),
+                                                     format!("{label} GPIO{pin}: {resp}"))
+                                                } else {
+                                                    (None, format!("{label} GPIO{pin}: {resp}"))
+                                                }
+                                            }
+                                            Err(e) => (None,
+                                                format!("tidak terhubung ke {ip}: {e}")),
+                                        },
+                                        Err(_) => (None, format!("IP tidak valid: {ip}")),
+                                    };
+                                    let _ = tx.send(Msg::LayoutLiveResult(pin, state, msg));
+                                });
+                            } else if kind == "switch" {
+                                let w = &mut self.layout_screens[self.layout_screen][i];
+                                w.switch_on = !w.switch_on;
+                            }
                         }
                     }
                     if resp.dragged() {
@@ -1483,10 +1660,10 @@ impl eframe::App for App {
                             if w.kind == "switch" {
                                 ui.horizontal(|ui| {
                                     ui.label("Switch GPIO (saklar/relay):");
-                                    ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                    pin_dropdown(ui, "switch-pin", &mut w.action_pin);
                                     ui.checkbox(&mut w.switch_on, "preview ON");
                                 });
-                                ui.weak("Tap switch di LCD/TV men-toggle GPIO ini. Pin LCD/touch (10,11,12,13,14,15,21,48), USB 19/20, dan input 17/18 ditolak firmware.");
+                                ui.weak("Pilih pin dari dropdown (hanya GPIO aman: tanpa LCD/touch, USB, UART, flash/PSRAM, input SPD). Tap switch di LCD/TV — atau klik di kanvas saat Kontrol langsung aktif — men-toggle GPIO ini.");
                             }
                             if w.kind == "gauge" {
                                 ui.horizontal(|ui| {
@@ -1513,11 +1690,11 @@ impl eframe::App for App {
                                         }
                                         "gpio.toggle" => {
                                             ui.label("GPIO:");
-                                            ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                            pin_dropdown(ui, "button-pin", &mut w.action_pin);
                                         }
                                         "gpio.set" => {
                                             ui.label("GPIO:");
-                                            ui.add(egui::DragValue::new(&mut w.action_pin).range(1..=48));
+                                            pin_dropdown(ui, "button-pin-set", &mut w.action_pin);
                                             ui.label("nilai:");
                                             ui.selectable_value(&mut w.action_value, 1, "1");
                                             ui.selectable_value(&mut w.action_value, 0, "0");
