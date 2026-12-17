@@ -12,6 +12,138 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+/// Katalog binding layout: (grup, [(bind, label Indonesia)]).
+/// Parity dengan firmware src/main.cpp bindText() (LCD + /display JS) —
+/// dijaga unit test `binding_catalog_parity`.
+const BINDINGS: &[(&str, &[(&str, &str)])] = &[
+    ("SPD / kontak", &[
+        ("spd.status", "Status SPD"),
+        ("spd.no", "Kontak NO"),
+        ("spd.nc", "Kontak NC"),
+    ]),
+    ("Sensor", &[
+        ("sensor.temp", "Suhu sensor"),
+        ("sensor.hum", "Kelembaban sensor"),
+        ("sensor.press", "Tekanan udara"),
+        ("sensor.type", "Tipe sensor"),
+        ("sensor.age", "Umur data sensor (detik)"),
+    ]),
+    ("Board ESP32", &[
+        ("board.temp", "Suhu chip"),
+        ("board.heap", "Heap bebas (%)"),
+        ("board.heap_kb", "Heap bebas (KB)"),
+        ("board.uptime", "Uptime board"),
+        ("board.uptime_s", "Uptime (detik)"),
+        ("board.chip", "Tipe chip"),
+        ("board.mac", "MAC address"),
+        ("board.panel", "Nama panel"),
+        ("board.flash_mb", "Ukuran flash"),
+        ("board.psram", "PSRAM"),
+    ]),
+    ("WiFi", &[
+        ("wifi.ip", "Alamat IP"),
+        ("wifi.rssi", "Kuat sinyal (dBm)"),
+        ("wifi.ssid", "Nama WiFi (SSID)"),
+        ("wifi.status", "Status WiFi"),
+    ]),
+    ("Waktu", &[
+        ("time.hhmm", "Jam (HH:MM)"),
+        ("time.hhmmss", "Jam + detik"),
+        ("time.date", "Tanggal"),
+        ("time.day", "Nama hari"),
+        ("time.datetime", "Hari + tanggal + jam"),
+    ]),
+    ("GPIO / relay (ON/OFF)", &[
+        ("gpio.4", "GPIO4 (relay/LED umum)"),
+        ("gpio.5", "GPIO5 (relay/LED umum)"),
+        ("gpio.16", "GPIO16"),
+        ("gpio.35", "GPIO35"),
+    ]),
+    ("Cuaca & Tren", &[
+        ("weather.temp", "Suhu cuaca luar"),
+        ("weather.hum", "Kelembaban luar"),
+        ("weather.cond", "Kondisi cuaca"),
+        ("weather.wind", "Kecepatan angin"),
+        ("weather.city", "Nama kota cuaca"),
+        ("weather.today_max", "Suhu maks hari ini"),
+        ("weather.today_min", "Suhu min hari ini"),
+        ("weather.tomorrow_cond", "Cuaca besok"),
+        ("weather.tomorrow_max", "Suhu maks besok"),
+        ("weather.tomorrow_min", "Suhu min besok"),
+        ("air.pm25", "Debu PM2.5"),
+        ("air.pm10", "Debu PM10"),
+        ("air.aqi", "Indeks kualitas udara (AQI)"),
+        ("crypto.btc", "Harga Bitcoin (BTC)"),
+        ("crypto.eth", "Harga Ethereum (ETH)"),
+    ]),
+    ("MQTT", &[
+        ("mqtt.topic", "Topic MQTT"),
+        ("mqtt.broker", "Broker MQTT"),
+        ("mqtt.last", "Publish terakhir"),
+    ]),
+];
+fn binding_label(bind: &str) -> String {
+    if bind.is_empty() { return "(teks tetap)".into(); }
+    for (_, items) in BINDINGS {
+        for (b, label) in *items {
+            if *b == bind { return format!("{label} ({b})"); }
+        }
+    }
+    bind.to_string() // bind bebas, mis. gpio.7
+}
+/// Nilai contoh untuk preview kanvas editor per binding.
+fn binding_sample(bind: &str, status_ok: bool, status: &str, ip: &str) -> String {
+    match bind {
+        "spd.status" => if status_ok { status.to_string() } else { "SEHAT".into() },
+        "spd.no" => "terbuka".into(),
+        "spd.nc" => "TERTUTUP".into(),
+        "sensor.temp" => "28.4C".into(),
+        "sensor.hum" => "65%".into(),
+        "sensor.press" => "1012hPa".into(),
+        "sensor.type" => "DHT22".into(),
+        "sensor.age" => "3 dtk".into(),
+        "board.temp" => "42C".into(),
+        "board.heap" => "82%".into(),
+        "board.heap_kb" => "214KB".into(),
+        "board.uptime" => "1d 02:03:04".into(),
+        "board.uptime_s" => "93784 dtk".into(),
+        "board.chip" => "ESP32-S3".into(),
+        "board.mac" => "10:BD:A3:61:BA:F4".into(),
+        "board.panel" => "Panel SPD".into(),
+        "board.flash_mb" => "8MB".into(),
+        "board.psram" => "2MB".into(),
+        "wifi.ip" => if status_ok { ip.to_string() } else { "192.168.4.1".into() },
+        "wifi.rssi" => "-55 dBm".into(),
+        "wifi.ssid" => "Artorius".into(),
+        "wifi.status" => "terhubung".into(),
+        "time.hhmm" => "17:56".into(),
+        "time.hhmmss" => "17:56:08".into(),
+        "time.date" => "17-12-2026".into(),
+        "time.day" => "Kamis".into(),
+        "time.datetime" => "Kamis 17-12-2026 17:56".into(),
+        "weather.temp" => "31.2C".into(),
+        "weather.hum" => "70%".into(),
+        "weather.cond" => "Berawan sebagian".into(),
+        "weather.wind" => "12.5 km/j".into(),
+        "weather.city" => "Surabaya".into(),
+        "weather.today_max" => "33.1C".into(),
+        "weather.today_min" => "25.4C".into(),
+        "weather.tomorrow_cond" => "Hujan ringan".into(),
+        "weather.tomorrow_max" => "32.0C".into(),
+        "weather.tomorrow_min" => "25.0C".into(),
+        "air.pm25" => "18 ug/m3".into(),
+        "air.pm10" => "32 ug/m3".into(),
+        "air.aqi" => "58".into(),
+        "crypto.btc" => "$97,123".into(),
+        "crypto.eth" => "$3,421".into(),
+        "mqtt.topic" => "espscope/telemetry".into(),
+        "mqtt.broker" => "broker.hivemq.com".into(),
+        "mqtt.last" => "OK 12 dtk lalu".into(),
+        b if b.starts_with("gpio.") => "OFF".into(),
+        _ => String::new(),
+    }
+}
+
 #[derive(Default, Clone)]
 struct Status {
     panel: String,
@@ -144,6 +276,8 @@ fn hex_color(hex: &str) -> Option<egui::Color32> {
 // <= lebar dalam widget; minimum 6px ruang desain (x scale di pemanggil).
 fn fit_font_size(base: f32, min: f32, max_w: f32,
                  mut measure: impl FnMut(f32) -> f32) -> f32 {
+    // target 94% lebar dalam: margin aman tepi kanan (sama dgn /display+LCD)
+    let max_w = max_w * 0.94;
     let mut fs = base.max(min);
     while fs > min && measure(fs) > max_w {
         fs = (fs - 0.5).max(min);
@@ -153,6 +287,8 @@ fn fit_font_size(base: f32, min: f32, max_w: f32,
 // Ellipsis hanya bila di font minimum pun masih overflow.
 fn ellipsize_fit(text: &str, max_w: f32,
                  mut measure: impl FnMut(&str) -> f32) -> String {
+    // tanpa faktor 0.94 lagi: fit_font_size sudah memberi margin;
+    // ellipsize hanya jalan di font minimum, pakai lebar dalam penuh.
     if measure(text) <= max_w { return text.to_string(); }
     let mut t: String = text.chars().collect();
     while t.chars().count() > 1 && measure(&format!("{t}\u{2026}")) > max_w {
@@ -381,6 +517,9 @@ struct App {
     layout_live_msg: String,
     layout_backup: Option<(Vec<Vec<LayoutWidget>>, Vec<String>, String, String)>,
     layout_importing: bool,
+    wx_city: String,
+    wx_lat: String,
+    wx_lon: String,
 }
 
 impl App {
@@ -452,6 +591,9 @@ impl App {
             layout_live_msg: String::new(),
             layout_backup: None,
             layout_importing: false,
+            wx_city: "Surabaya".into(),
+            wx_lat: "-7.2575".into(),
+            wx_lon: "112.7521".into(),
         };
         app.refresh_ports();
         app.start_ip_detect(false); // auto-detect IP board di background
@@ -1705,19 +1847,10 @@ impl eframe::App for App {
                             w_accent,
                         );
                     }
-                    let val = match w.bind.as_str() {
-                        "spd.status" => if self.status.ok { self.status.status.clone() } else { "SEHAT".into() },
-                        "sensor.temp" => "28.4C".into(),
-                        "sensor.hum" => "65%".into(),
-                        "sensor.press" => "1012hPa".into(),
-                        "time.hhmm" => "17:56".into(),
-                        "wifi.ip" => if self.status.ok { self.status.ip.clone() } else { "192.168.4.1".into() },
-                        "wifi.rssi" => "-55 dBm".into(),
-                        "board.temp" => "42C".into(),
-                        "board.heap" => "82%".into(),
-                        "spd.no" => "terbuka".into(),
-                        "spd.nc" => "TERTUTUP".into(),
-                        _ => w.label.clone(),
+                    let val = {
+                        let v = binding_sample(&w.bind, self.status.ok,
+                            &self.status.status, &self.status.ip);
+                        if v.is_empty() { w.label.clone() } else { v }
                     };
                     if w.kind == "gauge" {
                         let bar_h = (w.h * 0.18).clamp(6.0, 18.0) * scale;
@@ -1824,12 +1957,28 @@ impl eframe::App for App {
                             ui.add(egui::TextEdit::singleline(&mut self.layout_screens[self.layout_screen][i].label).desired_width(160.0));
                             ui.label("Binding data:");
                             egui::ComboBox::from_id_salt("bind")
-                                .selected_text(if self.layout_screens[self.layout_screen][i].bind.is_empty() { "(teks tetap)".to_string() } else { self.layout_screens[self.layout_screen][i].bind.clone() })
+                                .selected_text(binding_label(&self.layout_screens[self.layout_screen][i].bind))
+                                .width(260.0)
                                 .show_ui(ui, |ui| {
-                                    for b in ["", "spd.status", "spd.no", "spd.nc", "sensor.temp", "sensor.hum", "sensor.press", "time.hhmm", "wifi.ip", "wifi.rssi", "board.temp", "board.heap"] {
-                                        ui.selectable_value(&mut self.layout_screens[self.layout_screen][i].bind, b.into(), if b.is_empty() { "(teks tetap)" } else { b });
-                                    }
+                                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                        ui.selectable_value(&mut self.layout_screens[self.layout_screen][i].bind,
+                                            String::new(), "(teks tetap — pakai label)");
+                                        for (group, items) in BINDINGS {
+                                            ui.separator();
+                                            ui.strong(*group);
+                                            for (b, label) in *items {
+                                                ui.selectable_value(
+                                                    &mut self.layout_screens[self.layout_screen][i].bind,
+                                                    b.to_string(), format!("{label}  ({b})"));
+                                            }
+                                        }
+                                    });
                                 });
+                            // bind bebas: ketik manual, mis. gpio.7 untuk pin lain
+                            ui.add(egui::TextEdit::singleline(
+                                &mut self.layout_screens[self.layout_screen][i].bind)
+                                .desired_width(130.0)
+                                .hint_text("atau ketik: gpio.7"));
                             if ui.button("🗑 Hapus widget").clicked() {
                                 self.layout_screens[self.layout_screen].remove(i);
                                 self.layout_sel = None;
@@ -1983,6 +2132,47 @@ impl eframe::App for App {
                             Err(e) => self.layout_status = format!("gagal simpan: {e}"),
                         }
                     }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("🌦 Kota cuaca:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wx_city).desired_width(110.0));
+                    ui.label("Lat:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wx_lat).desired_width(80.0));
+                    ui.label("Lon:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wx_lon).desired_width(90.0));
+                    if ui.button("Simpan lokasi ke board").clicked() {
+                        let ip = self.ip.trim().to_string();
+                        let body = format!("lat={}&lon={}&city={}",
+                            urlencode(self.wx_lat.trim()), urlencode(self.wx_lon.trim()),
+                            urlencode(self.wx_city.trim()));
+                        let city = self.wx_city.clone();
+                        let tx = self.tx.clone();
+                        self.layout_status = format!("menyimpan lokasi cuaca {city} ke {ip} …");
+                        std::thread::spawn(move || {
+                            let msg = match format!("{ip}:80").parse::<std::net::SocketAddr>() {
+                                Ok(sa) => match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+                                    Ok(mut st) => {
+                                        let _ = st.set_read_timeout(Some(Duration::from_secs(3)));
+                                        let req = format!(
+                                            "POST /api/weather/config HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            body.len(), body);
+                                        let _ = st.write_all(req.as_bytes());
+                                        let mut resp = String::new();
+                                        let _ = st.read_to_string(&mut resp);
+                                        if resp.contains("200") {
+                                            format!("lokasi cuaca tersimpan: {city} (board fetch ulang cuaca/udara)")
+                                        } else {
+                                            format!("gagal simpan lokasi: {}", resp.lines().next().unwrap_or(""))
+                                        }
+                                    }
+                                    Err(e) => format!("gagal konek {ip}: {e}"),
+                                },
+                                Err(_) => format!("IP tidak valid: {ip}"),
+                            };
+                            let _ = tx.send(Msg::ProvDone(msg));
+                        });
+                    }
+                    ui.weak("binding weather.*/air.* ikut lokasi ini; crypto.btc/eth dari Binance");
                 });
                 if !self.layout_status.is_empty() {
                     ui.monospace(&self.layout_status);
@@ -3105,6 +3295,29 @@ mod layout_import_tests {
     }
 
     #[test]
+    fn binding_catalog_parity() {
+        // Setiap bind di katalog editor harus dikenal firmware (LCD bindText
+        // + /display JS di src/main.cpp) dan punya nilai contoh preview.
+        let fw = include_str!("../../src/main.cpp");
+        let mut n = 0;
+        for (_, items) in BINDINGS {
+            for (b, _) in *items {
+                n += 1;
+                // gpio.N dinamis: firmware mem-parse prefix "gpio."
+                assert!(fw.contains(&format!("\"{b}\""))
+                        || (b.starts_with("gpio.") && fw.contains("\"gpio.\"")),
+                    "bind {b} tidak ada di firmware src/main.cpp");
+                assert!(!binding_sample(b, false, "", "").is_empty(),
+                    "bind {b} tidak punya nilai contoh preview");
+            }
+        }
+        assert_eq!(n, 49);
+        // bind dinamis gpio.N
+        assert!(fw.contains("gpioBindPin") && fw.contains("gpioPin"));
+        assert_eq!(binding_sample("gpio.7", false, "", ""), "OFF");
+    }
+
+    #[test]
     fn switch_text_fit_45x52() {
         // widget 45x52, padding 6px/sisi -> lebar dalam 33px desain.
         // Ukur aproksimasi font bold: lebar ~0.55 * fs per karakter.
@@ -3124,6 +3337,24 @@ mod layout_import_tests {
         assert!(fs3 >= 6.0 && meas("GPIO35 OFF", fs3) <= inner, "fs3={fs3}");
         assert_eq!(ellipsize_fit("GPIO35 OFF", inner, |t| meas(t, fs3)),
                    "GPIO35 OFF");
+    }
+
+    #[test]
+    fn text_fit_right_edge_cases() {
+        // Kasus screenshot: teks overflow tepi kanan widget.
+        // Ukur aproksimasi font bold: lebar ~0.58 * fs per karakter.
+        let meas = |t: &str, fs: f32| t.chars().count() as f32 * 0.58 * fs;
+        // (teks, lebar widget, base font) — padding 6px/sisi di editor,
+        // hasil harus muat <= 94% lebar dalam, utuh tanpa ellipsis.
+        for (txt, ww, base) in [("ESPScope", 90.0f32, 20.0f32),
+                                ("Surabaya", 145.0, 32.0),
+                                ("Hujan lokal ringan", 145.0, 32.0)] {
+            let inner = ww - 12.0;
+            let fs = fit_font_size(base, 6.0, inner, |f| meas(txt, f));
+            assert!(meas(txt, fs) <= inner * 0.94,
+                    "{txt}: fs={fs} lebar={} > {}", meas(txt, fs), inner * 0.94);
+            assert_eq!(ellipsize_fit(txt, inner, |t| meas(t, fs)), txt);
+        }
     }
 
     #[test]

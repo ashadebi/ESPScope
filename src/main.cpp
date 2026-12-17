@@ -17,6 +17,7 @@
 #include <Adafruit_BME280.h>
 #include <PubSubClient.h>
 #include <ESPmDNS.h>
+#include <time.h>
 
 static const int PIN_NO = 18;
 static const int PIN_NC = 17;  // GPIO19/20 dipakai USB native S3
@@ -53,6 +54,15 @@ String tgSensorBind = "temp";    // temp|hum|press
 String tgSensorOp = ">";
 float tgSensorVal = 30.0f;
 static float sensorTemp = NAN, sensorHum = NAN, sensorPress = NAN;
+static String sensorType = "";
+static int sensorPin = -1;
+static uint32_t sensorAt = 0;
+static String mqttBroker = "", mqttTopic = "espscope/telemetry";
+static int mqttPort = 1883;
+static uint32_t mqttLastMs = 0;
+static bool mqttLastOk = false;
+static String mqttLastTopic = "";
+static bool gpioAllowed(int pin);
 String state = "BOOT", prevState = "";
 // State GPIO terakhir yang diset (switch widget di layout/display):
 // /api/status menyertakannya sebagai "gpio":{"4":1,...}
@@ -68,6 +78,11 @@ static void trackGpio(int pin, int v) {
     gpioTrackN++;
   }
 }
+int gpioTrackedVal(int pin) {
+  for (int i = 0; i < gpioTrackN; i++)
+    if (gpioTrackPin[i] == pin) return gpioTrackVal[i];
+  return -1;
+}
 bool noClosed = false, ncClosed = false;
 uint32_t stateSince = 0, bootMs = 0;
 String logBuf;
@@ -79,6 +94,42 @@ static String uptimeStr() {
            (unsigned long)(s / 86400), (unsigned long)((s / 3600) % 24),
            (unsigned long)((s / 60) % 60), (unsigned long)(s % 60));
   return String(b);
+}
+
+static uint32_t uptimeSec() { return (millis() - bootMs) / 1000; }
+static bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
+static String ipStr() { return wifiUp() ? WiFi.localIP().toString() : WiFi.softAPIP().toString(); }
+static String ssidStr() { return wifiUp() ? WiFi.SSID() : String(AP_SSID); }
+static float heapPct() { return 100.0f * ESP.getFreeHeap() / ESP.getHeapSize(); }
+static int sensorAgeS() { return sensorAt ? (int)((millis() - sensorAt) / 1000) : -1; }
+static int mqttLastAgeS() { return mqttLastMs ? (int)((millis() - mqttLastMs) / 1000) : -1; }
+static String mqttLastStr() {
+  if (!mqttLastMs) return "--";
+  return String(mqttLastOk ? "OK " : "GAGAL ") + mqttLastAgeS() + " dtk lalu";
+}
+static const char* DAY_ID[7] = {"Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"};
+static bool localTm(struct tm& t) {
+  return getLocalTime(&t, 10) && t.tm_year > 120;  // NTP belum sinkron = tahun 1970
+}
+static String timeBind(const String& bind) {
+  struct tm t;
+  if (!localTm(t)) return bind == "time.day" ? String("--") : String("--:--");
+  char b[40];
+  if (bind == "time.hhmm") strftime(b, sizeof(b), "%H:%M", &t);
+  else if (bind == "time.hhmmss") strftime(b, sizeof(b), "%H:%M:%S", &t);
+  else if (bind == "time.date") strftime(b, sizeof(b), "%d-%m-%Y", &t);
+  else if (bind == "time.day") return String(DAY_ID[t.tm_wday]);
+  else {  // time.datetime
+    char d[24]; strftime(d, sizeof(d), "%d-%m-%Y %H:%M", &t);
+    return String(DAY_ID[t.tm_wday]) + " " + d;
+  }
+  return String(b);
+}
+// Nilai GPIO untuk bind gpio.N: state terlacak dulu, lalu baca pin aman
+static int gpioBindVal(int pin) {
+  if (!gpioAllowed(pin)) return -1;
+  int v = gpioTrackedVal(pin);
+  return v >= 0 ? v : digitalRead(pin);
 }
 
 static void addLog(const String& m) {
@@ -244,27 +295,258 @@ static void telegramEventsPoll() {
   }
 }
 
+
+// ================= Data eksternal tren (cuaca/udara/crypto) =================
+// Open-Meteo (gratis, tanpa key) + Binance public ticker. Fetch HTTPS
+// setInsecure berkala hanya saat WiFi STA konek; gagal = cache lama tetap.
+// Cuaca+udara 15 menit, crypto 5 menit. Satu fetch per putaran loop agar
+// tidak memblokir lama. Lokasi NVS: wx_lat/wx_lon/wx_city.
+static float wxLat = -7.2575f, wxLon = 112.7521f;
+static String wxCity = "Surabaya";
+static float wxTemp = NAN, wxHum = NAN, wxWind = NAN;
+static int wxCode = -1;
+static float wxTodayMax = NAN, wxTodayMin = NAN;
+static float wxTomMax = NAN, wxTomMin = NAN;
+static int wxTomCode = -1;
+static float airPm25 = NAN, airPm10 = NAN, airAqi = NAN;
+static float cryptoBtc = NAN, cryptoEth = NAN;
+static uint32_t wxAt = 0, airAt = 0, cryptoAt = 0;
+static uint32_t wxNextMs = 0, cryptoNextMs = 0;
+static int extQueue = 0;  // bitmask: 1 cuaca, 2 udara, 4 btc, 8 eth
+
+static String wxCond(int code) {
+  switch (code) {
+    case 0: return "Cerah";
+    case 1: return "Cerah berawan";
+    case 2: return "Berawan sebagian";
+    case 3: return "Mendung";
+    case 45: case 48: return "Kabut";
+    case 51: case 53: case 55: return "Gerimis";
+    case 56: case 57: return "Gerimis beku";
+    case 61: return "Hujan ringan";
+    case 63: return "Hujan";
+    case 65: return "Hujan lebat";
+    case 66: case 67: return "Hujan beku";
+    case 71: case 73: case 75: case 77: return "Salju";
+    case 80: return "Hujan lokal ringan";
+    case 81: return "Hujan lokal";
+    case 82: return "Hujan lokal lebat";
+    case 85: case 86: return "Hujan salju";
+    case 95: return "Petir";
+    case 96: case 99: return "Petir + es";
+    default: return "--";
+  }
+}
+static String moneyStr(float v) {
+  if (isnan(v)) return "--";
+  long n = lroundf(v);
+  String digits = String(n), out = "$";
+  int len = digits.length();
+  for (int i = 0; i < len; i++) {
+    if (i && (len - i) % 3 == 0) out += ",";
+    out += digits[i];
+  }
+  return out;
+}
+// Ambil angka sesudah "key": mulai pencarian dari posisi from; NAN bila tidak ada
+static float jsonNumAfter(const String& j, const String& key, int from = 0) {
+  String pat = "\"" + key + "\":";
+  int i = j.indexOf(pat, from);
+  if (i < 0) return NAN;
+  i += pat.length();
+  while (i < (int)j.length() && (j[i] == ' ' || j[i] == '"')) i++;
+  if (j.startsWith("null", i)) return NAN;
+  return j.substring(i, i + 24).toFloat();
+}
+// Ambil elemen ke-idx dari array "key":[a,b,...]
+static float jsonArrNum(const String& j, const String& key, int idx) {
+  String pat = "\"" + key + "\":[";
+  int i = j.indexOf(pat);
+  if (i < 0) return NAN;
+  i += pat.length();
+  for (int k = 0; k < idx; k++) {
+    i = j.indexOf(',', i);
+    if (i < 0) return NAN;
+    i++;
+  }
+  while (i < (int)j.length() && j[i] == ' ') i++;
+  if (j.startsWith("null", i)) return NAN;
+  return j.substring(i, i + 24).toFloat();
+}
+static String httpsGet(const String& url) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(8);
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(client, url)) return "";
+  http.addHeader("User-Agent", "ESPScope-ESP32");
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  if (code != 200) addLog("fetch eksternal gagal HTTP " + String(code));
+  return body;
+}
+static String wxCoord(float v) { return String(v, 4); }
+static void fetchWeather() {
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + wxCoord(wxLat) +
+    "&longitude=" + wxCoord(wxLon) +
+    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m" +
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+    "&forecast_days=2&timezone=Asia%2FJakarta";
+  String j = httpsGet(url);
+  if (j.isEmpty()) return;
+  int cur = j.indexOf("\"current\":{");
+  if (cur < 0) cur = 0;
+  float t = jsonNumAfter(j, "temperature_2m", cur);
+  if (!isnan(t)) wxTemp = t;
+  float h = jsonNumAfter(j, "relative_humidity_2m", cur);
+  if (!isnan(h)) wxHum = h;
+  float c = jsonNumAfter(j, "weather_code", cur);
+  if (!isnan(c)) wxCode = (int)c;
+  float w = jsonNumAfter(j, "wind_speed_10m", cur);
+  if (!isnan(w)) wxWind = w;
+  int daily = j.indexOf("\"daily\":{");
+  if (daily >= 0) {
+    String dj = j.substring(daily);
+    float v;
+    if (!isnan(v = jsonArrNum(dj, "temperature_2m_max", 0))) wxTodayMax = v;
+    if (!isnan(v = jsonArrNum(dj, "temperature_2m_min", 0))) wxTodayMin = v;
+    if (!isnan(v = jsonArrNum(dj, "temperature_2m_max", 1))) wxTomMax = v;
+    if (!isnan(v = jsonArrNum(dj, "temperature_2m_min", 1))) wxTomMin = v;
+    if (!isnan(v = jsonArrNum(dj, "weather_code", 1))) wxTomCode = (int)v;
+  }
+  wxAt = millis();
+  addLog("cuaca " + wxCity + " " + String(wxTemp, 1) + "C " + wxCond(wxCode));
+}
+static void fetchAir() {
+  String url = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" +
+    wxCoord(wxLat) + "&longitude=" + wxCoord(wxLon) +
+    "&current=pm2_5,pm10,us_aqi&timezone=Asia%2FJakarta";
+  String j = httpsGet(url);
+  if (j.isEmpty()) return;
+  int cur = j.indexOf("\"current\":{");
+  if (cur < 0) cur = 0;
+  float v;
+  if (!isnan(v = jsonNumAfter(j, "pm2_5", cur))) airPm25 = v;
+  if (!isnan(v = jsonNumAfter(j, "pm10", cur))) airPm10 = v;
+  if (!isnan(v = jsonNumAfter(j, "us_aqi", cur))) airAqi = v;
+  airAt = millis();
+}
+static void fetchCrypto(const char* sym, float& dst) {
+  String j = httpsGet(String("https://api.binance.com/api/v3/ticker/price?symbol=") + sym);
+  if (j.isEmpty()) return;
+  float v = jsonNumAfter(j, "price");
+  if (!isnan(v) && v > 0) { dst = v; cryptoAt = millis(); }
+}
+static void extPoll() {
+  if (!wifiUp()) return;
+  uint32_t now = millis();
+  if ((int32_t)(now - wxNextMs) >= 0) {
+    extQueue |= 1 | 2;
+    wxNextMs = now + 15UL * 60 * 1000;
+  }
+  if ((int32_t)(now - cryptoNextMs) >= 0) {
+    extQueue |= 4 | 8;
+    cryptoNextMs = now + 5UL * 60 * 1000;
+  }
+  if (!extQueue) return;
+  if (extQueue & 1) { extQueue &= ~1; fetchWeather(); }
+  else if (extQueue & 2) { extQueue &= ~2; fetchAir(); }
+  else if (extQueue & 4) { extQueue &= ~4; fetchCrypto("BTCUSDT", cryptoBtc); }
+  else if (extQueue & 8) { extQueue &= ~8; fetchCrypto("ETHUSDT", cryptoEth); }
+}
+static void wxSaveConfig() {
+  prefs.putFloat("wx_lat", wxLat);
+  prefs.putFloat("wx_lon", wxLon);
+  prefs.putString("wx_city", wxCity);
+  wxNextMs = 0;  // fetch ulang segera dengan lokasi baru
+}
+static String numOrNull(float v, int dec = 1) {
+  return isnan(v) ? String("null") : String(v, dec);
+}
+static String weatherJson() {
+  String j = "{\"city\":\"" + jsonEscape(wxCity) + "\",\"lat\":" + String(wxLat, 4) +
+    ",\"lon\":" + String(wxLon, 4) +
+    ",\"temp\":" + numOrNull(wxTemp) + ",\"hum\":" + numOrNull(wxHum, 0) +
+    ",\"code\":" + String(wxCode) + ",\"cond\":\"" + wxCond(wxCode) + "\"" +
+    ",\"wind\":" + numOrNull(wxWind) +
+    ",\"today_max\":" + numOrNull(wxTodayMax) + ",\"today_min\":" + numOrNull(wxTodayMin) +
+    ",\"tomorrow_code\":" + String(wxTomCode) +
+    ",\"tomorrow_cond\":\"" + wxCond(wxTomCode) + "\"" +
+    ",\"tomorrow_max\":" + numOrNull(wxTomMax) +
+    ",\"tomorrow_min\":" + numOrNull(wxTomMin) +
+    ",\"age_s\":" + String(wxAt ? (int)((millis() - wxAt) / 1000) : -1) + "}";
+  return j;
+}
+static String airJson() {
+  return "{\"pm25\":" + numOrNull(airPm25) + ",\"pm10\":" + numOrNull(airPm10) +
+    ",\"aqi\":" + numOrNull(airAqi, 0) +
+    ",\"age_s\":" + String(airAt ? (int)((millis() - airAt) / 1000) : -1) + "}";
+}
+static String cryptoJson() {
+  return "{\"btc\":" + numOrNull(cryptoBtc, 2) + ",\"eth\":" + numOrNull(cryptoEth, 2) +
+    ",\"age_s\":" + String(cryptoAt ? (int)((millis() - cryptoAt) / 1000) : -1) + "}";
+}
+
 static String jsonStatus() {
   String j = "{";
-  j += "\"panel\":\"" + cfgName + "\",";
+  j += "\"panel\":\"" + jsonEscape(cfgName) + "\",";
   j += "\"status\":\"" + state + "\",";
   j += "\"no_closed\":" + String(noClosed ? "true" : "false") + ",";
   j += "\"nc_closed\":" + String(ncClosed ? "true" : "false") + ",";
   j += "\"gpio18\":" + String(digitalRead(PIN_NO)) + ",";
   j += "\"gpio17\":" + String(digitalRead(PIN_NC)) + ",";
   j += "\"uptime\":\"" + uptimeStr() + "\",";
-  j += "\"wifi\":\"" + String(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("(AP saja)")) + "\",";
-  j += "\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
-  j += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
+  j += "\"uptime_s\":" + String(uptimeSec()) + ",";
+  j += "\"wifi\":\"" + jsonEscape(wifiUp() ? WiFi.SSID() : String("(AP saja)")) + "\",";
+  j += "\"ssid\":\"" + jsonEscape(ssidStr()) + "\",";
+  j += "\"wifi_status\":\"" + String(wifiUp() ? "terhubung" : "AP saja") + "\",";
+  j += "\"ip\":\"" + ipStr() + "\",";
+  j += "\"rssi\":" + String(wifiUp() ? WiFi.RSSI() : 0) + ",";
+  j += "\"chip\":\"" + jsonEscape(String(ESP.getChipModel())) + "\",";
+  j += "\"mac\":\"" + WiFi.macAddress() + "\",";
+  j += "\"flash_mb\":" + String(ESP.getFlashChipSize() / 1048576) + ",";
+  j += "\"psram\":" + String(ESP.getPsramSize() ? "true" : "false") + ",";
+  j += "\"psram_mb\":" + String(ESP.getPsramSize() / 1048576) + ",";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
-  j += "\"heap_pct\":" + String(100.0f * ESP.getFreeHeap() / ESP.getHeapSize(), 1) + ",";
+  j += "\"heap_kb\":" + String(ESP.getFreeHeap() / 1024) + ",";
+  j += "\"heap_pct\":" + String(heapPct(), 1) + ",";
   j += "\"board_temp\":" + String(temperatureRead(), 1) + ",";
+  j += "\"sensor_type\":\"" + jsonEscape(sensorType) + "\",";
+  j += "\"sensor_age_s\":" + String(sensorAgeS()) + ",";
   j += "\"sensor_temp\":" + (isnan(sensorTemp) ? String("null") : String(sensorTemp, 1)) + ",";
   j += "\"sensor_hum\":" + (isnan(sensorHum) ? String("null") : String(sensorHum, 1)) + ",";
   j += "\"sensor_press\":" + (isnan(sensorPress) ? String("null") : String(sensorPress, 1)) + ",";
+  j += "\"mqtt_broker\":\"" + jsonEscape(mqttBroker) + "\",";
+  j += "\"mqtt_topic\":\"" + jsonEscape(mqttTopic) + "\",";
+  j += "\"mqtt_last_age_s\":" + String(mqttLastAgeS()) + ",";
+  j += "\"mqtt_last_ok\":" + String(mqttLastOk ? "true" : "false") + ",";
+  j += "\"mqtt_last_topic\":\"" + jsonEscape(mqttLastTopic) + "\",";
+  struct tm t;
+  j += "\"datetime\":\"" + (localTm(t) ? jsonEscape(timeBind("time.datetime")) : String("")) + "\",";
+  j += "\"weather\":" + weatherJson() + ",";
+  j += "\"air\":" + airJson() + ",";
+  j += "\"crypto\":" + cryptoJson() + ",";
   j += "\"gpio\":{";
+  // Pin aman umum selalu dilaporkan (bind gpio.N di Display Mode langsung
+  // jalan); nilai terlacak (switch/toggle) menang atas bacaan mentah.
+  static const int gpioReport[] = {1,2,4,5,6,7,8,9,16,22,23,24,25,
+                                   33,34,35,36,37,38,39,40,41,42,47};
+  bool firstGpio = true;
+  for (int pin : gpioReport) {
+    int v = gpioTrackedVal(pin);
+    if (v < 0) v = digitalRead(pin);
+    if (!firstGpio) j += ",";
+    firstGpio = false;
+    j += "\"" + String(pin) + "\":" + String(v);
+  }
   for (int i = 0; i < gpioTrackN; i++) {
-    if (i) j += ",";
+    bool listed = false;
+    for (int pin : gpioReport) if (pin == gpioTrackPin[i]) listed = true;
+    if (listed) continue;
+    if (!firstGpio) j += ",";
+    firstGpio = false;
     j += "\"" + String(gpioTrackPin[i]) + "\":" + String(gpioTrackVal[i]);
   }
   j += "}}";
@@ -341,19 +623,19 @@ body.dim #stage{filter:brightness(.12)}
  text-transform:uppercase;white-space:nowrap;overflow:hidden}
 .w .vl{font-weight:800;line-height:1.15;white-space:nowrap;overflow:hidden}
 .w button{width:100%;height:100%;border:0;border-radius:6px;background:#0369a1;color:#fff;
- font:inherit;font-weight:800;cursor:pointer}
+ font:inherit;font-weight:800;cursor:pointer;padding:0 6px}
 .w button:active{background:#0284c7}
 .w button:disabled{background:#334155;color:#94a3b8;cursor:not-allowed}
 .gbar{position:absolute;left:8px;right:8px;bottom:7px;height:11px;border:1px solid #64748b;border-radius:5px}
 .swrow{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:space-between}
-.swlb{font-weight:700;white-space:nowrap;overflow:hidden;line-height:1.15;flex:none;text-align:center}
+.swlb{width:100%;font-weight:700;white-space:nowrap;overflow:hidden;line-height:1.15;flex:none;text-align:center}
 .pill{position:relative;flex:none;background:#64748b;border-radius:999px;cursor:pointer;transition:background .25s}
 .pill i{position:absolute;top:50%;left:8%;width:42%;height:76%;transform:translateY(-50%);
  background:#fff;border-radius:50%;transition:left .25s;display:block}
 .pill.on{background:#0284c7}
 .pill.on i{left:50%}
 .pill.dis{opacity:.45;cursor:not-allowed}
-.swst{font-weight:700;color:#94a3b8;white-space:nowrap;overflow:hidden;line-height:1.1;flex:none;text-align:center}
+.swst{width:100%;font-weight:700;color:#94a3b8;white-space:nowrap;overflow:hidden;line-height:1.1;flex:none;text-align:center}
 .gfill{height:100%;width:0;background:#38bdf8;border-radius:5px;transition:width .6s}
 .sehat{color:#4ade80}.rusak{color:#f87171}.putus{color:#fbbf24}.error{color:#f472b6}
 #dots{position:fixed;left:0;right:0;bottom:14px;display:flex;gap:8px;justify-content:center;z-index:5}
@@ -396,29 +678,97 @@ function sensor(k){ // status datar (sensor_temp) atau bersarang (sensor.temp_c)
  if(st["sensor_"+k]!==undefined)return num(st["sensor_"+k]);
  if(st.sensor)return num(st.sensor[{temp:"temp_c",hum:"humidity",press:"pressure_hpa"}[k]]);
  return null;}
+function pad2(n){return String(n).padStart(2,"0");}
+const DAY_ID=["Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"];
+function timeText(b){const d=new Date();
+ const hm=pad2(d.getHours())+":"+pad2(d.getMinutes());
+ if(b==="time.hhmm")return hm;
+ if(b==="time.hhmmss")return hm+":"+pad2(d.getSeconds());
+ const dt=pad2(d.getDate())+"-"+pad2(d.getMonth()+1)+"-"+d.getFullYear();
+ if(b==="time.date")return dt;
+ if(b==="time.day")return DAY_ID[d.getDay()];
+ return DAY_ID[d.getDay()]+" "+dt+" "+hm;}
+function wxNum(k){return st.weather?num(st.weather[k]):null;}
+function airNum(k){return st.air?num(st.air[k]):null;}
+function money(v){return (v===null||v===undefined)?"--":"$"+Math.round(v).toLocaleString("en-US");}
+function gpioPin(b){const m=/^gpio\.(\d+)$/.exec(b||"");return m?+m[1]:-1;}
 function bindText(b){
+ const gp=gpioPin(b);
+ if(gp>=0){if(reservedPin(gp))return "--";
+  const v=st.gpio?st.gpio[gp]:undefined;
+  return v===undefined?"--":(v?"ON":"OFF");}
  switch(b){
   case "spd.status":return st.status||"--";
   case "spd.no":return st.no_closed===undefined?"--":(st.no_closed?"TERTUTUP":"terbuka");
   case "spd.nc":return st.nc_closed===undefined?"--":(st.nc_closed?"TERTUTUP":"terbuka");
-  case "wifi.ip":return st.ip||"--";
-  case "wifi.rssi":return (st.rssi===undefined?"--":st.rssi+" dBm");
-  case "board.temp":return st.board_temp===undefined?"--":Math.round(st.board_temp)+"C";
-  case "board.heap":return st.heap_pct===undefined?"--":Math.round(st.heap_pct)+"%";
   case "sensor.temp":{const v=sensor("temp");return v===null?"--C":v.toFixed(1)+"C";}
   case "sensor.hum":{const v=sensor("hum");return v===null?"--%":Math.round(v)+"%";}
   case "sensor.press":{const v=sensor("press");return v===null?"--hPa":Math.round(v)+"hPa";}
-  case "time.hhmm":{const d=new Date();
-   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");}
+  case "sensor.type":return st.sensor_type||"--";
+  case "sensor.age":return (st.sensor_age_s===undefined||st.sensor_age_s<0)?"--":st.sensor_age_s+" dtk";
+  case "board.temp":return st.board_temp===undefined?"--":Math.round(st.board_temp)+"C";
+  case "board.heap":return st.heap_pct===undefined?"--":Math.round(st.heap_pct)+"%";
+  case "board.heap_kb":return st.heap_kb===undefined?"--":st.heap_kb+"KB";
+  case "board.uptime":return st.uptime||"--";
+  case "board.uptime_s":return st.uptime_s===undefined?"--":st.uptime_s+" dtk";
+  case "board.chip":return st.chip||"--";
+  case "board.mac":return st.mac||"--";
+  case "board.panel":return st.panel||"--";
+  case "board.flash_mb":return st.flash_mb===undefined?"--":st.flash_mb+"MB";
+  case "board.psram":return st.psram_mb?(st.psram_mb+"MB"):(st.psram?"ada":"tidak ada");
+  case "wifi.ip":return st.ip||"--";
+  case "wifi.rssi":return (st.rssi===undefined?"--":st.rssi+" dBm");
+  case "wifi.ssid":return st.ssid||st.wifi||"--";
+  case "wifi.status":return st.wifi_status||"--";
+  case "time.hhmm":case "time.hhmmss":case "time.date":
+  case "time.day":case "time.datetime":return timeText(b);
+  case "mqtt.topic":return st.mqtt_topic||"--";
+  case "mqtt.broker":return st.mqtt_broker||"--";
+  case "mqtt.last":return (st.mqtt_last_age_s===undefined||st.mqtt_last_age_s<0)
+   ?"--":((st.mqtt_last_ok?"OK ":"GAGAL ")+st.mqtt_last_age_s+" dtk lalu");
+  case "weather.temp":return wxNum("temp")===null?"--C":wxNum("temp").toFixed(1)+"C";
+  case "weather.hum":return wxNum("hum")===null?"--%":Math.round(wxNum("hum"))+"%";
+  case "weather.cond":return (st.weather&&st.weather.cond)||"--";
+  case "weather.wind":return wxNum("wind")===null?"--":wxNum("wind").toFixed(1)+" km/j";
+  case "weather.city":return (st.weather&&st.weather.city)||"--";
+  case "weather.today_max":return wxNum("today_max")===null?"--C":wxNum("today_max").toFixed(1)+"C";
+  case "weather.today_min":return wxNum("today_min")===null?"--C":wxNum("today_min").toFixed(1)+"C";
+  case "weather.tomorrow_cond":return (st.weather&&st.weather.tomorrow_cond)||"--";
+  case "weather.tomorrow_max":return wxNum("tomorrow_max")===null?"--C":wxNum("tomorrow_max").toFixed(1)+"C";
+  case "weather.tomorrow_min":return wxNum("tomorrow_min")===null?"--C":wxNum("tomorrow_min").toFixed(1)+"C";
+  case "air.pm25":return airNum("pm25")===null?"--":Math.round(airNum("pm25"))+" ug/m3";
+  case "air.pm10":return airNum("pm10")===null?"--":Math.round(airNum("pm10"))+" ug/m3";
+  case "air.aqi":return airNum("aqi")===null?"--":String(Math.round(airNum("aqi")));
+  case "crypto.btc":return money(st.crypto?st.crypto.btc:null);
+  case "crypto.eth":return money(st.crypto?st.crypto.eth:null);
   default:return "-";}}
 function bindNum(b){
+ const gp=gpioPin(b);
+ if(gp>=0){const v=st.gpio?st.gpio[gp]:undefined;
+  return v===undefined?null:(v?1:0);}
  switch(b){
   case "sensor.temp":return sensor("temp");
   case "sensor.hum":return sensor("hum");
   case "sensor.press":return sensor("press");
+  case "sensor.age":return num(st.sensor_age_s);
   case "wifi.rssi":return num(st.rssi);
   case "board.temp":return num(st.board_temp);
   case "board.heap":return num(st.heap_pct);
+  case "board.heap_kb":return num(st.heap_kb);
+  case "board.uptime_s":return num(st.uptime_s);
+  case "board.flash_mb":return num(st.flash_mb);
+  case "weather.temp":return wxNum("temp");
+  case "weather.hum":return wxNum("hum");
+  case "weather.wind":return wxNum("wind");
+  case "weather.today_max":return wxNum("today_max");
+  case "weather.today_min":return wxNum("today_min");
+  case "weather.tomorrow_max":return wxNum("tomorrow_max");
+  case "weather.tomorrow_min":return wxNum("tomorrow_min");
+  case "air.pm25":return airNum("pm25");
+  case "air.pm10":return airNum("pm10");
+  case "air.aqi":return airNum("aqi");
+  case "crypto.btc":return st.crypto?num(st.crypto.btc):null;
+  case "crypto.eth":return st.crypto?num(st.crypto.eth):null;
   default:return null;}}
 function normalize(l){
  if(l&&Array.isArray(l.screens)&&l.screens.length)
@@ -431,19 +781,34 @@ function reservedPin(p){return [10,11,12,13,14,15,17,18,21,48,19,20,43,44].inclu
  ||p<1||p>48||(p>=26&&p<=32);}
 const _mc=document.createElement("canvas").getContext("2d");
 function textW(el,txt,fs){const cs=getComputedStyle(el);
- _mc.font=cs.fontWeight+" "+fs+"px "+cs.fontFamily;
- const ls=parseFloat(cs.letterSpacing)||0;
- return _mc.measureText(txt).width+ls*Math.max(0,txt.length-1);}
+ let t=txt;
+ if(cs.textTransform==="uppercase")t=t.toUpperCase();
+ else if(cs.textTransform==="lowercase")t=t.toLowerCase();
+ _mc.font=cs.fontStyle+" "+cs.fontWeight+" "+fs+"px "+cs.fontFamily;
+ try{_mc.letterSpacing="0px";}catch(e){}
+ const ls=cs.letterSpacing==="normal"?0:(parseFloat(cs.letterSpacing)||0);
+ return _mc.measureText(t).width+ls*Math.max(0,t.length-1);}
 function fitFont(el,base,maxW){ // shrink iteratif sampai muat; min 6px desain,
  // ellipsis hanya bila di 6px pun masih overflow. Ukur via canvas:
  // scrollWidth elemen ellipsis/flex tidak mencerminkan lebar teks asli.
  if(el._full===undefined||el.textContent!==el._shown)el._full=el.textContent;
+ // target 94% lebar dalam: margin aman thd beda ukur canvas vs render CSS
+ // (font-weight/letter-spacing/padding/box-sizing/scale transform).
+ const target=Math.max(1,maxW*0.94);
  let txt=el._full,fs=Math.max(6,base);
- while(fs>6&&textW(el,txt,fs)>maxW)fs=Math.max(6,fs-0.5);
- if(textW(el,txt,fs)>maxW){let t=txt;
-  while(t.length>1&&textW(el,t+"\u2026",fs)>maxW)t=t.slice(0,-1);
+ while(fs>6&&textW(el,txt,fs)>target)fs=Math.max(6,fs-0.5);
+ if(textW(el,txt,fs)>target){let t=txt;
+  while(t.length>1&&textW(el,t+"\u2026",fs)>target)t=t.slice(0,-1);
   txt=t+"\u2026";}
  el.textContent=txt;el._shown=txt;el.style.fontSize=fs+"px";
+ // Guard akhir DOM asli: shrink sampai tidak overflow tepi kanan.
+ for(let i=0;i<80&&fs>6&&el.clientWidth>0&&el.scrollWidth>el.clientWidth;i++){
+  fs=Math.max(6,fs-0.5);el.style.fontSize=fs+"px";}
+ if(el.clientWidth>0&&el.scrollWidth>el.clientWidth){
+  let t=el._full;
+  while(t.length>1){t=t.slice(0,-1);el.textContent=t+"\u2026";
+   if(el.scrollWidth<=el.clientWidth)break;}
+  el._shown=el.textContent;}
  return fs;}
 function render(){
  const n=normalize(layout);screens=n.screens;
@@ -528,7 +893,7 @@ function render(){
  if(screens.length>1)screens.forEach((s,i)=>{const i2=document.createElement("i");
   if(i===idx)i2.className="on";dots.appendChild(i2);});
  $("prev").style.display=$("next").style.display=screens.length>1?"flex":"none";
- update();}
+ update();requestAnimationFrame(update);}
 function update(){
  els.forEach(e=>{
   const w=e.w;
@@ -536,18 +901,18 @@ function update(){
    e.pill.classList.toggle("on",on);
    e.pill.style.background=on&&hexOk(w.accent)?w.accent:"";
    if(e.swst){e.swst.textContent="GPIO"+e.pin+" "+(on?"ON":"OFF");
-    fitFont(e.swst,e.stFs||9,(w.w||100)-12);}
-   if(e.swlb)fitFont(e.swlb,e.lbFs||12,(w.w||100)-12);
+    fitFont(e.swst,e.stFs||9,(w.w||100)-16);}
+   if(e.swlb)fitFont(e.swlb,e.lbFs||12,(w.w||100)-16);
    return;}
-  if(e.lb)fitFont(e.lb,e.lbFs||10,(w.w||100)-12);
+  if(e.lb)fitFont(e.lb,e.lbFs||10,(w.w||100)-16);
   if(e.btn){fitFont(e.btn,w.font_size?w.font_size
-    :Math.max(9,Math.min(24,(w.h||40)*0.42)),(w.w||100)-26);return;}
+    :Math.max(9,Math.min(24,(w.h||40)*0.42)),(w.w||100)-28);return;}
   if(!e.vl)return;
   const txt=w.bind?bindText(w.bind):(w.label||"");
   e.vl.textContent=txt;
   e.vl.className="vl"+(w.bind==="spd.status"&&!hexOk(w.color)?" "+
    ({SEHAT:"sehat",RUSAK:"rusak",PUTUS:"putus"}[st.status]||"error"):"");
-  fitFont(e.vl,e.baseFs||20,(w.w||100)-12);
+  fitFont(e.vl,e.baseFs||20,(w.w||100)-16);
   if(e.fill){const v=bindNum(w.bind),mn=(w.min??0),mx=(w.max??100);
    let f=(v===null||mx<=mn)?0:(v-mn)/(mx-mn);
    e.fill.style.width=(Math.max(0,Math.min(1,f))*100)+"%";}});}
@@ -586,7 +951,8 @@ let curT=null;
 document.addEventListener("mousemove",()=>{document.body.classList.remove("hidecur");
  clearTimeout(curT);curT=setTimeout(()=>document.body.classList.add("hidecur"),3000);});
 function fit(){const s=Math.min(innerWidth/320,innerHeight/240);
- stage.style.transform="scale("+s+")";}
+ stage.style.transform="scale("+s+")";if(els.length)update();}
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>{if(els.length)update();});
 addEventListener("resize",fit);
 async function loadLayout(){
  try{const r=await fetch("/layout");if(!r.ok)throw 0;
@@ -668,8 +1034,8 @@ static String configPage() {
 // bersama LCD) — modul ILI9341 2.8" umum. Fallback CST816 I2C SDA8 SCL9.
 // Layout dari editor PanelForge dikirim POST /layout (JSON), disimpan
 // di LittleFS, dirender ulang tiap 2 detik / saat status berubah.
-// Bind tersedia: spd.status, spd.no, spd.nc, time.hhmm, board.temp,
-// board.heap, wifi.ip, wifi.rssi
+// Bind tersedia: katalog lengkap di bindText() di bawah (SPD/sensor/board/
+// WiFi/waktu/gpio.N/mqtt), sama dengan dropdown editor desktop.
 static bool gpioAllowed(int pin);
 static String mqttPublishTo(const String& topic, const String& payload);
 #ifdef WITH_LCD
@@ -695,40 +1061,101 @@ static const char DEFAULT_LAYOUT[] PROGMEM = R"JSON(
  {"type":"value","x":165,"y":180,"w":145,"h":48,"label":"IP","bind":"wifi.ip"}
 ]})JSON";
 
+// Katalog binding layout (parity dengan editor desktop BINDINGS):
+// spd.status spd.no spd.nc sensor.temp sensor.hum sensor.press sensor.type
+// sensor.age board.temp board.heap board.heap_kb board.uptime board.uptime_s
+// board.chip board.mac board.panel board.flash_mb board.psram wifi.ip
+// wifi.rssi wifi.ssid wifi.status time.hhmm time.hhmmss time.date time.day
+// time.datetime gpio.4 gpio.5 gpio.16 gpio.35 (dinamis gpio.N) mqtt.topic
+// mqtt.broker mqtt.last weather.temp weather.hum weather.cond weather.wind
+// weather.city weather.today_max weather.today_min weather.tomorrow_cond
+// weather.tomorrow_max weather.tomorrow_min air.pm25 air.pm10 air.aqi
+// crypto.btc crypto.eth
+static int gpioBindPin(const String& bind) {
+  if (!bind.startsWith("gpio.")) return -1;
+  String n = bind.substring(5);
+  if (n.isEmpty()) return -1;
+  for (size_t i = 0; i < n.length(); i++)
+    if (!isdigit((unsigned char)n[i])) return -1;
+  return n.toInt();
+}
 static String bindText(const String& bind) {
+  int gp = gpioBindPin(bind);
+  if (gp >= 0) {
+    int v = gpioBindVal(gp);
+    return v < 0 ? String("--") : String(v ? "ON" : "OFF");
+  }
   if (bind == "spd.status") return state;
   if (bind == "spd.no") return noClosed ? "TERTUTUP" : "terbuka";
   if (bind == "spd.nc") return ncClosed ? "TERTUTUP" : "terbuka";
-  if (bind == "wifi.ip")
-    return WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString()
-                                         : WiFi.softAPIP().toString();
-  if (bind == "wifi.rssi")
-    return String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + " dBm";
-  if (bind == "board.temp") return String(temperatureRead(), 0) + "C";
   if (bind == "sensor.temp") return isnan(sensorTemp) ? String("--C") : String(sensorTemp, 1) + "C";
   if (bind == "sensor.hum") return isnan(sensorHum) ? String("--%") : String(sensorHum, 0) + "%";
   if (bind == "sensor.press") return isnan(sensorPress) ? String("--hPa") : String(sensorPress, 0) + "hPa";
-  if (bind == "board.heap")
-    return String((int)(100.0f * ESP.getFreeHeap() / ESP.getHeapSize())) + "%";
-  if (bind == "time.hhmm") {
-    struct tm t;
-    if (!getLocalTime(&t, 10)) return "--:--";
-    char b[8];
-    strftime(b, sizeof(b), "%H:%M", &t);
-    return String(b);
-  }
+  if (bind == "sensor.type") return sensorType.isEmpty() ? String("--") : sensorType;
+  if (bind == "sensor.age") return sensorAgeS() < 0 ? String("--") : String(sensorAgeS()) + " dtk";
+  if (bind == "board.temp") return String(temperatureRead(), 0) + "C";
+  if (bind == "board.heap") return String((int)heapPct()) + "%";
+  if (bind == "board.heap_kb") return String(ESP.getFreeHeap() / 1024) + "KB";
+  if (bind == "board.uptime") return uptimeStr();
+  if (bind == "board.uptime_s") return String(uptimeSec()) + " dtk";
+  if (bind == "board.chip") return String(ESP.getChipModel());
+  if (bind == "board.mac") return WiFi.macAddress();
+  if (bind == "board.panel") return cfgName;
+  if (bind == "board.flash_mb") return String(ESP.getFlashChipSize() / 1048576) + "MB";
+  if (bind == "board.psram")
+    return ESP.getPsramSize() ? String(ESP.getPsramSize() / 1048576) + "MB"
+                              : String("tidak ada");
+  if (bind == "wifi.ip") return ipStr();
+  if (bind == "wifi.rssi") return String(wifiUp() ? WiFi.RSSI() : 0) + " dBm";
+  if (bind == "wifi.ssid") return ssidStr();
+  if (bind == "wifi.status") return wifiUp() ? "terhubung" : "AP saja";
+  if (bind.startsWith("time.")) return timeBind(bind);
+  if (bind == "mqtt.topic") return mqttTopic;
+  if (bind == "mqtt.broker") return mqttBroker.isEmpty() ? String("--") : mqttBroker;
+  if (bind == "mqtt.last") return mqttLastStr();
+  if (bind == "weather.temp") return isnan(wxTemp) ? String("--C") : String(wxTemp, 1) + "C";
+  if (bind == "weather.hum") return isnan(wxHum) ? String("--%") : String(wxHum, 0) + "%";
+  if (bind == "weather.cond") return wxCond(wxCode);
+  if (bind == "weather.wind") return isnan(wxWind) ? String("--") : String(wxWind, 1) + " km/j";
+  if (bind == "weather.city") return wxCity;
+  if (bind == "weather.today_max") return isnan(wxTodayMax) ? String("--C") : String(wxTodayMax, 1) + "C";
+  if (bind == "weather.today_min") return isnan(wxTodayMin) ? String("--C") : String(wxTodayMin, 1) + "C";
+  if (bind == "weather.tomorrow_cond") return wxCond(wxTomCode);
+  if (bind == "weather.tomorrow_max") return isnan(wxTomMax) ? String("--C") : String(wxTomMax, 1) + "C";
+  if (bind == "weather.tomorrow_min") return isnan(wxTomMin) ? String("--C") : String(wxTomMin, 1) + "C";
+  if (bind == "air.pm25") return isnan(airPm25) ? String("--") : String(airPm25, 0) + " ug/m3";
+  if (bind == "air.pm10") return isnan(airPm10) ? String("--") : String(airPm10, 0) + " ug/m3";
+  if (bind == "air.aqi") return isnan(airAqi) ? String("--") : String(airAqi, 0);
+  if (bind == "crypto.btc") return moneyStr(cryptoBtc);
+  if (bind == "crypto.eth") return moneyStr(cryptoEth);
   return "-";
 }
 
 static float bindNum(const String& bind) {
-  if (bind == "board.heap")
-    return 100.0f * ESP.getFreeHeap() / ESP.getHeapSize();
-  if (bind == "board.temp") return temperatureRead();
+  int gp = gpioBindPin(bind);
+  if (gp >= 0) { int v = gpioBindVal(gp); return v < 0 ? 0 : v; }
   if (bind == "sensor.temp") return isnan(sensorTemp) ? 0 : sensorTemp;
   if (bind == "sensor.hum") return isnan(sensorHum) ? 0 : sensorHum;
   if (bind == "sensor.press") return isnan(sensorPress) ? 0 : sensorPress;
-  if (bind == "wifi.rssi")
-    return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  if (bind == "sensor.age") return sensorAgeS() < 0 ? 0 : sensorAgeS();
+  if (bind == "board.temp") return temperatureRead();
+  if (bind == "board.heap") return heapPct();
+  if (bind == "board.heap_kb") return ESP.getFreeHeap() / 1024;
+  if (bind == "board.uptime_s") return uptimeSec();
+  if (bind == "board.flash_mb") return ESP.getFlashChipSize() / 1048576;
+  if (bind == "wifi.rssi") return wifiUp() ? WiFi.RSSI() : 0;
+  if (bind == "weather.temp") return isnan(wxTemp) ? 0 : wxTemp;
+  if (bind == "weather.hum") return isnan(wxHum) ? 0 : wxHum;
+  if (bind == "weather.wind") return isnan(wxWind) ? 0 : wxWind;
+  if (bind == "weather.today_max") return isnan(wxTodayMax) ? 0 : wxTodayMax;
+  if (bind == "weather.today_min") return isnan(wxTodayMin) ? 0 : wxTodayMin;
+  if (bind == "weather.tomorrow_max") return isnan(wxTomMax) ? 0 : wxTomMax;
+  if (bind == "weather.tomorrow_min") return isnan(wxTomMin) ? 0 : wxTomMin;
+  if (bind == "air.pm25") return isnan(airPm25) ? 0 : airPm25;
+  if (bind == "air.pm10") return isnan(airPm10) ? 0 : airPm10;
+  if (bind == "air.aqi") return isnan(airAqi) ? 0 : airAqi;
+  if (bind == "crypto.btc") return isnan(cryptoBtc) ? 0 : cryptoBtc;
+  if (bind == "crypto.eth") return isnan(cryptoEth) ? 0 : cryptoEth;
   return 0;
 }
 
@@ -751,12 +1178,14 @@ static int fontForPx(int px, bool numeric) {
 }
 // Kecilkan font sampai teks muat lebar widget (auto-fit)
 static int fitFont(const String& txt, int font, int maxW) {
+  maxW = (int)(maxW * 0.94f);  // margin aman tepi kanan
   while (font > 1 && tft.textWidth(txt, font) > maxW)
     font = (font == 8 || font == 7 || font == 6) ? 4 : (font == 4 ? 2 : 1);
   return font;
 }
 // Ellipsis hanya bila font terkecil pun masih overflow lebar dalam widget
 static String fitText(const String& txt, int font, int maxW) {
+  maxW = (int)(maxW * 0.94f);  // margin aman tepi kanan
   if (tft.textWidth(txt, font) <= maxW) return txt;
   String t = txt;
   while (t.length() > 1 && tft.textWidth(t + "..", font) > maxW)
@@ -1103,16 +1532,11 @@ static void handleTouchTap(int lx, int ly) {
 // Serial: SENSOR DHT22|DHT11|DS18B20 <pin> | SENSOR BME280 | SENSOR READ
 //         MQTT <broker> <port> <topic> | MQTTPUB | MQTTPREVIEW
 // HTTP:   /api/sensor?type=dht22&pin=4 | /api/mqtt (preview payload)
-static String sensorType = "";
-static int sensorPin = -1;
-static uint32_t sensorAt = 0;
 static DHT* dht = nullptr;
 static OneWire* oneWire = nullptr;
 static DallasTemperature* dallas = nullptr;
 static Adafruit_BME280 bme;
 static bool bmeOk = false;
-static String mqttBroker = "", mqttTopic = "espscope/telemetry";
-static int mqttPort = 1883;
 static WiFiClient mqttNet;
 static PubSubClient mqtt(mqttNet);
 
@@ -1188,6 +1612,7 @@ static String mqttPublish() {
     return "ERR MQTT connect gagal rc=" + String(mqtt.state());
   String payload = mqttPayload();
   bool ok = mqtt.publish(mqttTopic.c_str(), payload.c_str());
+  mqttLastMs = millis(); mqttLastOk = ok; mqttLastTopic = mqttTopic;
   mqtt.loop();
   return String(ok ? "OK MQTTPUB " : "ERR MQTTPUB gagal ") + mqttTopic + " " + payload;
 }
@@ -1202,6 +1627,7 @@ static String mqttPublishTo(const String& topic, const String& payload) {
     return "ERR MQTT connect gagal rc=" + String(mqtt.state());
   String body = payload.isEmpty() ? mqttPayload() : payload;
   bool ok = mqtt.publish(topic.c_str(), body.c_str());
+  mqttLastMs = millis(); mqttLastOk = ok; mqttLastTopic = topic;
   mqtt.loop();
   return String(ok ? "OK MQTTPUB " : "ERR MQTTPUB gagal ") + topic + " " + body;
 }
@@ -1354,6 +1780,22 @@ static void serialProvisionPoll() {
         tgSensorVal = f[10].toFloat();
         tgSaveAll();
         Serial.println("TELEGRAM_SAVED chat " + tgChatMasked());
+      } else if (line.startsWith("WXCFG\t")) {
+        // WXCFG<tab>lat<tab>lon<tab>city
+        int t1 = line.indexOf('\t', 6);
+        int t2 = t1 < 0 ? -1 : line.indexOf('\t', t1 + 1);
+        if (t1 < 0 || t2 < 0) {
+          Serial.println("ERR WXCFG format: WXCFG<tab>lat<tab>lon<tab>city");
+        } else {
+          wxLat = line.substring(6, t1).toFloat();
+          wxLon = line.substring(t1 + 1, t2).toFloat();
+          String city = line.substring(t2 + 1); city.trim();
+          if (!city.isEmpty()) wxCity = city;
+          wxSaveConfig();
+          Serial.println("OK WXCFG " + wxCity + " " + String(wxLat, 4) + "," + String(wxLon, 4));
+        }
+      } else if (line == "WXSTATUS") {
+        Serial.println("WXSTATUS " + weatherJson() + " " + airJson() + " " + cryptoJson());
       } else if (line == "TGTEST") {
         String err;
         if (telegramSend(telegramTestText(), &err)) Serial.println("TGTEST_OK");
@@ -1397,7 +1839,11 @@ void setup() {
   mqttBroker = prefs.getString("mqtt_broker", "");
   mqttPort = prefs.getInt("mqtt_port", 1883);
   mqttTopic = prefs.getString("mqtt_topic", "espscope/telemetry");
+  wxLat = prefs.getFloat("wx_lat", -7.2575f);
+  wxLon = prefs.getFloat("wx_lon", 112.7521f);
+  wxCity = prefs.getString("wx_city", "Surabaya");
 
+  configTime(7 * 3600, 0, "pool.ntp.org");  // WIB, untuk bind time.*
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID);
   if (!cfgSsid.isEmpty()) WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
@@ -1492,6 +1938,20 @@ void setup() {
       String("{\"ok\":") + (ok ? "true" : "false") +
       ",\"error\":\"" + jsonEscape(err) + "\"}");
   });
+  server.on("/api/weather", HTTP_GET, []() {
+    server.send(200, "application/json",
+      "{\"weather\":" + weatherJson() + ",\"air\":" + airJson() +
+      ",\"crypto\":" + cryptoJson() + "}");
+  });
+  server.on("/api/weather/config", HTTP_POST, []() {
+    if (server.hasArg("lat")) wxLat = server.arg("lat").toFloat();
+    if (server.hasArg("lon")) wxLon = server.arg("lon").toFloat();
+    if (server.hasArg("city") && !server.arg("city").isEmpty())
+      wxCity = server.arg("city");
+    wxSaveConfig();
+    server.send(200, "application/json",
+      "{\"ok\":true,\"weather\":" + weatherJson() + "}");
+  });
   server.on("/config", []() { server.send(200, "text/html", configPage()); });
   server.on("/save", HTTP_POST, []() {
     prefs.putString("name", server.arg("name"));
@@ -1519,6 +1979,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  extPoll();  // cuaca/udara/crypto berkala (satu fetch per putaran)
   startMdns(cfgName, state);  // no-op bila IP tidak berubah; jalan saat STA dapat IP
   serialProvisionPoll();
 #ifdef WITH_LCD
