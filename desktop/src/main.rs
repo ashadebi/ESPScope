@@ -140,6 +140,27 @@ fn hex_color(hex: &str) -> Option<egui::Color32> {
     let v = u32::from_str_radix(h, 16).ok()?;
     Some(egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
+// Auto-fit teks widget: kecilkan font iteratif sampai lebar terukur
+// <= lebar dalam widget; minimum 6px ruang desain (x scale di pemanggil).
+fn fit_font_size(base: f32, min: f32, max_w: f32,
+                 mut measure: impl FnMut(f32) -> f32) -> f32 {
+    let mut fs = base.max(min);
+    while fs > min && measure(fs) > max_w {
+        fs = (fs - 0.5).max(min);
+    }
+    fs
+}
+// Ellipsis hanya bila di font minimum pun masih overflow.
+fn ellipsize_fit(text: &str, max_w: f32,
+                 mut measure: impl FnMut(&str) -> f32) -> String {
+    if measure(text) <= max_w { return text.to_string(); }
+    let mut t: String = text.chars().collect();
+    while t.chars().count() > 1 && measure(&format!("{t}\u{2026}")) > max_w {
+        t.pop();
+    }
+    format!("{t}\u{2026}")
+}
+
 fn color_hex(c: egui::Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
@@ -1667,18 +1688,19 @@ impl eframe::App for App {
                     let mut label_row = 0.0f32;
                     if !w.label.is_empty() && !is_text
                         && w.kind != "button" && w.kind != "switch" {
-                        let mut lfs = (w.h * 0.22).clamp(7.0, 18.0) * scale;
-                        loop {
-                            let g = painter.layout_no_wrap(w.label.clone(),
-                                egui::FontId::proportional(lfs), w_accent);
-                            if g.size().x <= wr.width() - 16.0 || lfs <= 7.0 { break; }
-                            lfs -= 1.0;
-                        }
+                        let inner_w = wr.width() - 12.0 * scale;
+                        let lfs = fit_font_size((w.h * 0.22).clamp(7.0, 18.0) * scale,
+                            6.0 * scale, inner_w, |fs| painter.layout_no_wrap(
+                                w.label.clone(), egui::FontId::proportional(fs),
+                                w_accent).size().x);
+                        let lb_txt = ellipsize_fit(&w.label, inner_w, |t| painter
+                            .layout_no_wrap(t.to_string(),
+                                egui::FontId::proportional(lfs), w_accent).size().x);
                         label_row = lfs * 1.15 + 4.0;
                         painter.text(
-                            egui::pos2(wr.left() + 10.0, wr.top() + label_row / 2.0 + 2.0),
+                            egui::pos2(wr.left() + 6.0 * scale, wr.top() + label_row / 2.0 + 2.0),
                             egui::Align2::LEFT_CENTER,
-                            &w.label,
+                            lb_txt,
                             egui::FontId::proportional(lfs),
                             w_accent,
                         );
@@ -1710,17 +1732,19 @@ impl eframe::App for App {
                     if w.kind == "switch" {
                         // label atas proporsional, pill tengah, state bawah —
                         // semua diskalakan dari ukuran widget (sama dgn /display)
-                        let mut lfs = if w.font_size > 0 { w.font_size as f32 * scale }
-                            else { (w.h * 0.24).clamp(8.0, 20.0) * scale };
-                        loop {
-                            let g = painter.layout_no_wrap(w.label.clone(),
-                                egui::FontId::proportional(lfs), w_fg);
-                            if g.size().x <= wr.width() - 12.0 || lfs <= 7.0 { break; }
-                            lfs -= 1.0;
-                        }
+                        let inner_w = wr.width() - 12.0 * scale;
+                        let lfs = fit_font_size(
+                            if w.font_size > 0 { w.font_size as f32 * scale }
+                            else { (w.h * 0.24).clamp(8.0, 20.0) * scale },
+                            6.0 * scale, inner_w, |fs| painter.layout_no_wrap(
+                                w.label.clone(), egui::FontId::proportional(fs),
+                                w_fg).size().x);
+                        let lb_txt = ellipsize_fit(&w.label, inner_w, |t| painter
+                            .layout_no_wrap(t.to_string(),
+                                egui::FontId::proportional(lfs), w_fg).size().x);
                         painter.text(
-                            egui::pos2(wr.center().x, wr.top() + lfs * 0.75 + 2.0),
-                            egui::Align2::CENTER_CENTER, &w.label,
+                            egui::pos2(wr.center().x, wr.top() + (w.h * 0.24).clamp(8.0, 20.0) * scale * 0.62),
+                            egui::Align2::CENTER_CENTER, lb_txt,
                             egui::FontId::proportional(lfs), w_fg);
                         let pill_w = (w.w * 0.74).min(w.h * 1.35).max(24.0) * scale;
                         let pill_h = (w.h * 0.38).min(pill_w / scale * 0.55).max(13.0) * scale;
@@ -1733,24 +1757,34 @@ impl eframe::App for App {
                                      else { pill.left() + pill_h / 2.0 };
                         painter.circle_filled(egui::pos2(knob_x, pill.center().y),
                             (pill_h / 2.0 - 3.0).max(4.0), egui::Color32::WHITE);
+                        let st_txt = format!("GPIO{} {}",
+                            w.action_pin, if w.switch_on { "ON" } else { "OFF" });
+                        let sfs = fit_font_size((w.h * 0.18).clamp(7.0, 13.0) * scale,
+                            6.0 * scale, inner_w, |fs| painter.layout_no_wrap(
+                                st_txt.clone(), egui::FontId::proportional(fs),
+                                w_fg).size().x);
+                        let st_disp = ellipsize_fit(&st_txt, inner_w, |t| painter
+                            .layout_no_wrap(t.to_string(),
+                                egui::FontId::proportional(sfs), w_fg).size().x);
                         painter.text(
                             egui::pos2(wr.center().x, wr.bottom() - (w.h * 0.12).clamp(7.0, 13.0) * scale),
-                            egui::Align2::CENTER_CENTER,
-                            format!("GPIO{} {}", w.action_pin, if w.switch_on { "ON" } else { "OFF" }),
-                            egui::FontId::proportional((w.h * 0.18).clamp(7.0, 13.0) * scale), w_fg);
+                            egui::Align2::CENTER_CENTER, st_disp,
+                            egui::FontId::proportional(sfs), w_fg);
                     } else if w.kind == "button" {
                         let inner = wr.shrink(4.0);
                         painter.rect_filled(inner, 7.0, w_accent);
-                        let mut fs = if w.font_size > 0 { w.font_size as f32 * scale }
-                                     else { (w.h * 0.34).clamp(11.0, 22.0) * scale };
-                        loop {
-                            let g = painter.layout_no_wrap(w.label.clone(),
-                                egui::FontId::proportional(fs), w_fg);
-                            if g.size().x <= inner.width() - 10.0 || fs <= 9.0 { break; }
-                            fs -= 1.0;
-                        }
+                        let inner_w = inner.width() - 12.0 * scale;
+                        let fs = fit_font_size(
+                            if w.font_size > 0 { w.font_size as f32 * scale }
+                            else { (w.h * 0.34).clamp(11.0, 22.0) * scale },
+                            6.0 * scale, inner_w, |f| painter.layout_no_wrap(
+                                w.label.clone(), egui::FontId::proportional(f),
+                                w_fg).size().x);
+                        let lb_txt = ellipsize_fit(&w.label, inner_w, |t| painter
+                            .layout_no_wrap(t.to_string(),
+                                egui::FontId::proportional(fs), w_fg).size().x);
                         painter.text(inner.center(), egui::Align2::CENTER_CENTER,
-                            &w.label, egui::FontId::proportional(fs),
+                            lb_txt, egui::FontId::proportional(fs),
                             hex_color(&w.color).unwrap_or(egui::Color32::WHITE));
                     } else if w.kind != "text" || w.bind.is_empty() {
                         let big = w.kind == "clock" || w.bind == "spd.status";
@@ -1761,16 +1795,15 @@ impl eframe::App for App {
                                 (w.font_size as f32 * scale).min(avail_h) }
                             else if big { (avail_h * 0.92).min(46.0 * scale) }
                             else { (avail_h * 0.85).min(32.0 * scale) };
-                        fs = fs.max(8.0);
-                        // auto-fit: kecilkan sampai muat lebar widget
-                        loop {
-                            let g = painter.layout_no_wrap(val.clone(),
-                                egui::FontId::proportional(fs), w_fg);
-                            if g.size().x <= wr.width() - 16.0 || fs <= 9.0 { break; }
-                            fs -= 1.0;
-                        }
+                        let inner_w = wr.width() - 12.0 * scale;
+                        let fs = fit_font_size(fs, 6.0 * scale, inner_w,
+                            |f| painter.layout_no_wrap(val.clone(),
+                                egui::FontId::proportional(f), w_fg).size().x);
+                        let val = ellipsize_fit(&val, inner_w, |t| painter
+                            .layout_no_wrap(t.to_string(),
+                                egui::FontId::proportional(fs), w_fg).size().x);
                         painter.text(
-                            egui::pos2(wr.left() + 10.0, wr.top() + label_row
+                            egui::pos2(wr.left() + 6.0 * scale, wr.top() + label_row
                                 + (wr.height() - label_row) / 2.0),
                             egui::Align2::LEFT_CENTER,
                             val,
@@ -3069,6 +3102,28 @@ mod layout_import_tests {
         assert_eq!(imp.screens.len(), 1);
         assert_eq!(imp.screens[0][0].bind, "spd.status");
         assert_eq!(imp.screens[0][1].action, "backlight.toggle");
+    }
+
+    #[test]
+    fn switch_text_fit_45x52() {
+        // widget 45x52, padding 6px/sisi -> lebar dalam 33px desain.
+        // Ukur aproksimasi font bold: lebar ~0.55 * fs per karakter.
+        let inner = 45.0 - 12.0;
+        let meas = |t: &str, fs: f32| t.chars().count() as f32 * 0.55 * fs;
+        // label "Pompa": base 52*0.24=12.48 -> menyusut sampai muat, tanpa ellipsis
+        let fs = fit_font_size(12.48, 6.0, inner, |f| meas("Pompa", f));
+        assert!(fs < 12.48 && fs >= 6.0 && meas("Pompa", fs) <= inner, "fs={fs}");
+        assert_eq!(ellipsize_fit("Pompa", inner, |t| meas(t, fs)), "Pompa");
+        // label "Lampu teras": mentok min 6px, baru ellipsis
+        let fs2 = fit_font_size(12.48, 6.0, inner, |f| meas("Lampu teras", f));
+        assert_eq!(fs2, 6.0);
+        let disp = ellipsize_fit("Lampu teras", inner, |t| meas(t, fs2));
+        assert!(disp.ends_with('\u{2026}') && meas(&disp, fs2) <= inner, "{disp}");
+        // state "GPIO35 OFF": base 52*0.18=9.36 -> muat utuh tanpa ellipsis
+        let fs3 = fit_font_size(9.36, 6.0, inner, |f| meas("GPIO35 OFF", f));
+        assert!(fs3 >= 6.0 && meas("GPIO35 OFF", fs3) <= inner, "fs3={fs3}");
+        assert_eq!(ellipsize_fit("GPIO35 OFF", inner, |t| meas(t, fs3)),
+                   "GPIO35 OFF");
     }
 
     #[test]

@@ -338,22 +338,22 @@ body.dim #stage{filter:brightness(.12)}
 .w{position:absolute;background:#1e293b;border-radius:6px;padding:5px 8px;overflow:hidden}
 #stage.light .w{background:#e2e8f0}
 .w .lb{font-size:9px;font-weight:700;letter-spacing:.04em;color:#38bdf8;
- text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.w .vl{font-weight:800;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ text-transform:uppercase;white-space:nowrap;overflow:hidden}
+.w .vl{font-weight:800;line-height:1.15;white-space:nowrap;overflow:hidden}
 .w button{width:100%;height:100%;border:0;border-radius:6px;background:#0369a1;color:#fff;
  font:inherit;font-weight:800;cursor:pointer}
 .w button:active{background:#0284c7}
 .w button:disabled{background:#334155;color:#94a3b8;cursor:not-allowed}
 .gbar{position:absolute;left:8px;right:8px;bottom:7px;height:11px;border:1px solid #64748b;border-radius:5px}
 .swrow{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:space-between}
-.swlb{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;line-height:1.15}
+.swlb{font-weight:700;white-space:nowrap;overflow:hidden;line-height:1.15;flex:none;text-align:center}
 .pill{position:relative;flex:none;background:#64748b;border-radius:999px;cursor:pointer;transition:background .25s}
 .pill i{position:absolute;top:50%;left:8%;width:42%;height:76%;transform:translateY(-50%);
  background:#fff;border-radius:50%;transition:left .25s;display:block}
 .pill.on{background:#0284c7}
 .pill.on i{left:50%}
 .pill.dis{opacity:.45;cursor:not-allowed}
-.swst{font-weight:700;color:#94a3b8;white-space:nowrap;line-height:1.1}
+.swst{font-weight:700;color:#94a3b8;white-space:nowrap;overflow:hidden;line-height:1.1;flex:none;text-align:center}
 .gfill{height:100%;width:0;background:#38bdf8;border-radius:5px;transition:width .6s}
 .sehat{color:#4ade80}.rusak{color:#f87171}.putus{color:#fbbf24}.error{color:#f472b6}
 #dots{position:fixed;left:0;right:0;bottom:14px;display:flex;gap:8px;justify-content:center;z-index:5}
@@ -429,9 +429,21 @@ function normalize(l){
 function hexOk(c){return typeof c==="string"&&/^#[0-9a-fA-F]{6}$/.test(c);}
 function reservedPin(p){return [10,11,12,13,14,15,17,18,21,48,19,20,43,44].includes(p)
  ||p<1||p>48||(p>=26&&p<=32);}
-function fitFont(el,base,maxW){ // auto-fit: kecilkan sampai muat lebar widget
- let fs=base;el.style.fontSize=fs+"px";
- while(el.scrollWidth>maxW&&fs>6){fs-=1;el.style.fontSize=fs+"px";}
+const _mc=document.createElement("canvas").getContext("2d");
+function textW(el,txt,fs){const cs=getComputedStyle(el);
+ _mc.font=cs.fontWeight+" "+fs+"px "+cs.fontFamily;
+ const ls=parseFloat(cs.letterSpacing)||0;
+ return _mc.measureText(txt).width+ls*Math.max(0,txt.length-1);}
+function fitFont(el,base,maxW){ // shrink iteratif sampai muat; min 6px desain,
+ // ellipsis hanya bila di 6px pun masih overflow. Ukur via canvas:
+ // scrollWidth elemen ellipsis/flex tidak mencerminkan lebar teks asli.
+ if(el._full===undefined||el.textContent!==el._shown)el._full=el.textContent;
+ let txt=el._full,fs=Math.max(6,base);
+ while(fs>6&&textW(el,txt,fs)>maxW)fs=Math.max(6,fs-0.5);
+ if(textW(el,txt,fs)>maxW){let t=txt;
+  while(t.length>1&&textW(el,t+"\u2026",fs)>maxW)t=t.slice(0,-1);
+  txt=t+"\u2026";}
+ el.textContent=txt;el._shown=txt;el.style.fontSize=fs+"px";
  return fs;}
 function render(){
  const n=normalize(layout);screens=n.screens;
@@ -465,9 +477,11 @@ function render(){
     try{toast(await(await fetch("/api/gpio?pin="+pin+"&mode=toggle")).text());poll();}
     catch(err){toast("Gagal: board tidak terjangkau");}};
    const stt=document.createElement("div");stt.className="swst";
-   stt.style.fontSize=Math.max(7,Math.min(13,H*0.18))+"px";
+   const stFs=Math.max(6,Math.min(13,H*0.18));
+   stt.style.fontSize=stFs+"px";
+   lb.style.minHeight=(H*0.24)+"px";stt.style.minHeight=(H*0.18)+"px";
    row.appendChild(lb);row.appendChild(pill);row.appendChild(stt);d.appendChild(row);
-   e.pill=pill;e.pin=pin;e.swlb=lb;e.lbFs=lbFs;e.swst=stt;
+   e.pill=pill;e.pin=pin;e.swlb=lb;e.lbFs=lbFs;e.swst=stt;e.stFs=stFs;
   }else if(w.type==="button"){
    const b=document.createElement("button");
    b.textContent=w.label||"Button";
@@ -521,10 +535,11 @@ function update(){
   if(e.pill){const on=!!(st.gpio&&st.gpio[e.pin]);
    e.pill.classList.toggle("on",on);
    e.pill.style.background=on&&hexOk(w.accent)?w.accent:"";
-   if(e.swst)e.swst.textContent="GPIO"+e.pin+" "+(on?"ON":"OFF");
+   if(e.swst){e.swst.textContent="GPIO"+e.pin+" "+(on?"ON":"OFF");
+    fitFont(e.swst,e.stFs||9,(w.w||100)-12);}
    if(e.swlb)fitFont(e.swlb,e.lbFs||12,(w.w||100)-12);
    return;}
-  if(e.lb)fitFont(e.lb,e.lbFs||10,(w.w||100)-16);
+  if(e.lb)fitFont(e.lb,e.lbFs||10,(w.w||100)-12);
   if(e.btn){fitFont(e.btn,w.font_size?w.font_size
     :Math.max(9,Math.min(24,(w.h||40)*0.42)),(w.w||100)-26);return;}
   if(!e.vl)return;
@@ -532,7 +547,7 @@ function update(){
   e.vl.textContent=txt;
   e.vl.className="vl"+(w.bind==="spd.status"&&!hexOk(w.color)?" "+
    ({SEHAT:"sehat",RUSAK:"rusak",PUTUS:"putus"}[st.status]||"error"):"");
-  fitFont(e.vl,e.baseFs||20,(w.w||100)-16);
+  fitFont(e.vl,e.baseFs||20,(w.w||100)-12);
   if(e.fill){const v=bindNum(w.bind),mn=(w.min??0),mx=(w.max??100);
    let f=(v===null||mx<=mn)?0:(v-mn)/(mx-mn);
    e.fill.style.width=(Math.max(0,Math.min(1,f))*100)+"%";}});}
@@ -736,9 +751,17 @@ static int fontForPx(int px, bool numeric) {
 }
 // Kecilkan font sampai teks muat lebar widget (auto-fit)
 static int fitFont(const String& txt, int font, int maxW) {
-  while (font > 2 && tft.textWidth(txt, font) > maxW)
-    font = (font == 8 || font == 7 || font == 6) ? 4 : 2;
+  while (font > 1 && tft.textWidth(txt, font) > maxW)
+    font = (font == 8 || font == 7 || font == 6) ? 4 : (font == 4 ? 2 : 1);
   return font;
+}
+// Ellipsis hanya bila font terkecil pun masih overflow lebar dalam widget
+static String fitText(const String& txt, int font, int maxW) {
+  if (tft.textWidth(txt, font) <= maxW) return txt;
+  String t = txt;
+  while (t.length() > 1 && tft.textWidth(t + "..", font) > maxW)
+    t.remove(t.length() - 1);
+  return t + "..";
 }
 static bool numericText(const String& t) {
   for (size_t i = 0; i < t.length(); i++) {
@@ -834,7 +857,7 @@ static void renderLayout() {
       int lf = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false)
                                       : (hh >= 56 ? 4 : 2), ww - 12);
       tft.setTextColor(wFg, wPanel);
-      tft.drawCentreString(lb, x + ww / 2, y + 4, lf);
+      tft.drawCentreString(fitText(lb, lf, ww - 12), x + ww / 2, y + 4, lf);
       int pillW = max(24, min((int)(ww * 0.74), (int)(hh * 1.35)));
       int pillH = max(13, min((int)(hh * 0.38), (int)(pillW * 0.55)));
       int px = x + (ww - pillW) / 2, py = y + (hh - pillH) / 2 + 4;
@@ -843,18 +866,20 @@ static void renderLayout() {
       int knobR = max(5, pillH / 2 - 3);
       tft.fillCircle(on ? px + pillW - pillH / 2 : px + pillH / 2,
                      py + pillH / 2, knobR, TFT_WHITE);
+      String stTxt = String("GPIO") + pin + (on ? " ON" : " OFF");
+      int sf = fitFont(stTxt, 2, ww - 12);
       tft.setTextColor(wAccent, wPanel);
-      tft.drawCentreString(String("GPIO") + pin + (on ? " ON" : " OFF"),
-                           x + ww / 2, y + hh - 16, 2);
+      tft.drawCentreString(fitText(stTxt, sf, ww - 12),
+                           x + ww / 2, y + hh - (sf == 1 ? 11 : 16), sf);
       continue;
     }
     bool isText = bind.isEmpty() && type != "button" && type != "gauge";
     int labelRow = 0;
     if (!label.isEmpty() && type != "button" && !isText) {
-      int lf = fitFont(label, hh >= 72 ? 4 : 2, ww - 16);
+      int lf = fitFont(label, hh >= 72 ? 4 : 2, ww - 12);
       labelRow = (lf == 4 ? 28 : 18);
       tft.setTextColor(wAccent, wPanel);
-      tft.drawString(label, x + 8, y + 4, lf);
+      tft.drawString(fitText(label, lf, ww - 12), x + 6, y + 4, lf);
     }
     if (type == "gauge") {
       float mn = w["min"] | 0, mx = w["max"] | 100;
@@ -870,17 +895,17 @@ static void renderLayout() {
       int avail = hh - labelRow - barH - 12;
       int gf = fontPx > 0 ? fontForPx(fontPx, numericText(gv)) : 4;
       if (avail < 30) gf = 2;
-      gf = fitFont(gv, gf, ww - 16);
+      gf = fitFont(gv, gf, ww - 12);
       tft.setTextColor(wFg, wPanel);
-      tft.drawString(gv, x + 8, y + labelRow + 4, gf);
+      tft.drawString(fitText(gv, gf, ww - 12), x + 6, y + labelRow + 4, gf);
     } else if (type == "button") {
       tft.fillRoundRect(x + 3, y + 3, ww - 6, hh - 6, 6, wAccent);
       String lb = label.isEmpty() ? "Button" : label;
-      int bf = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false) : 4, ww - 16);
+      int bf = fitFont(lb, fontPx > 0 ? fontForPx(fontPx, false) : 4, ww - 12);
       uint16_t bc = TFT_WHITE;
       hex565(w["color"] | "", bc);
       tft.setTextColor(bc, wAccent);
-      tft.drawCentreString(lb, x + ww / 2, y + hh / 2 - 10, bf);
+      tft.drawCentreString(fitText(lb, bf, ww - 12), x + ww / 2, y + hh / 2 - 10, bf);
     } else {
       String val = bind.isEmpty() ? label : bindText(bind);
       bool customColor = hex565(w["color"] | "", wFg);
@@ -892,8 +917,8 @@ static void renderLayout() {
       int avail = hh - labelRow - 8;  // nilai tidak menimpa label
       if (avail < 52 && font >= 6) font = 4;
       if (avail < 30) font = 2;
-      font = fitFont(val, font, ww - 16);
-      tft.drawString(val, x + 8, y + labelRow + 4, font);
+      font = fitFont(val, font, ww - 12);
+      tft.drawString(fitText(val, font, ww - 12), x + 6, y + labelRow + 4, font);
     }
   }
 }
