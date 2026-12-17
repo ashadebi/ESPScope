@@ -25,11 +25,11 @@ static const char* AP_SSID = "SPD-Monitor";
 
 // mDNS: board bisa dijangkau sebagai espscope.local (GUI auto-detect IP)
 static bool mdnsStarted = false;
-static String mdnsIp;
+static String mdnsIp, mdnsName;  // nama ikut dicek: ganti nama -> TXT refresh
 static void startMdns(const String& panelName, const String& st) {
   String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString()
                                             : WiFi.softAPIP().toString();
-  if (mdnsStarted && ip == mdnsIp) return;
+  if (mdnsStarted && ip == mdnsIp && panelName == mdnsName) return;
   if (mdnsStarted) MDNS.end();
   if (MDNS.begin("espscope")) {
     MDNS.addService("http", "tcp", 80);
@@ -38,6 +38,7 @@ static void startMdns(const String& panelName, const String& st) {
     MDNS.addServiceTxt("http", "tcp", "app", "ESPScope");
     mdnsStarted = true;
     mdnsIp = ip;
+    mdnsName = panelName;
   }
 }
 
@@ -138,6 +139,31 @@ static void addLog(const String& m) {
   Serial.println(m);
 }
 
+// Nama board (pref NVS "name", default "Panel SPD"): identitas board di
+// alert Telegram ({panel}), /api/status, mDNS TXT, dashboard, MQTT/webhook.
+static bool setBoardName(String name, String* err = nullptr) {
+  name.trim();
+  if (name.isEmpty()) { if (err) *err = "nama board tidak boleh kosong"; return false; }
+  if (name.length() > 32) { if (err) *err = "nama board maks 32 karakter"; return false; }
+  cfgName = name;
+  prefs.putString("name", cfgName);
+  addLog("nama board: " + cfgName);
+  return true;
+}
+static String htmlEscape(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '\'') out += "&#39;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
 static String computeState() {
   if (!noClosed && ncClosed) return "SEHAT";
   if (noClosed && !ncClosed) return "RUSAK";
@@ -145,12 +171,13 @@ static String computeState() {
   return "ERROR_WIRING";
 }
 
+static String jsonEscape(const String& in);
 static void sendWebhook(const String& st) {
   if (cfgWebhook.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
   http.begin(cfgWebhook);
   http.addHeader("Content-Type", "application/json");
-  String body = "{\"panel\":\"" + cfgName + "\",\"status\":\"" + st +
+  String body = "{\"panel\":\"" + jsonEscape(cfgName) + "\",\"board_name\":\"" + jsonEscape(cfgName) + "\",\"status\":\"" + st +
                 "\",\"no_closed\":" + (noClosed ? "true" : "false") +
                 ",\"nc_closed\":" + (ncClosed ? "true" : "false") + "}";
   int code = http.POST(body);
@@ -312,6 +339,8 @@ static float airPm25 = NAN, airPm10 = NAN, airAqi = NAN;
 static float cryptoBtc = NAN, cryptoEth = NAN;
 static uint32_t wxAt = 0, airAt = 0, cryptoAt = 0;
 static uint32_t wxNextMs = 0, cryptoNextMs = 0;
+static String cryptoErr = "belum fetch";
+static int cryptoHttp = 0;
 static int extQueue = 0;  // bitmask: 1 cuaca, 2 udara, 4 btc, 8 eth
 
 static String wxCond(int code) {
@@ -373,15 +402,17 @@ static float jsonArrNum(const String& j, const String& key, int idx) {
   if (j.startsWith("null", i)) return NAN;
   return j.substring(i, i + 24).toFloat();
 }
-static String httpsGet(const String& url) {
+static String httpsGet(const String& url, int* codeOut = nullptr) {
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(8);
   HTTPClient http;
   http.setTimeout(8000);
-  if (!http.begin(client, url)) return "";
+  if (!http.begin(client, url)) { if (codeOut) *codeOut = -1000; return ""; }
   http.addHeader("User-Agent", "ESPScope-ESP32");
+  http.addHeader("Accept", "application/json");
   int code = http.GET();
+  if (codeOut) *codeOut = code;
   String body = code == 200 ? http.getString() : "";
   http.end();
   if (code != 200) addLog("fetch eksternal gagal HTTP " + String(code));
@@ -433,11 +464,49 @@ static void fetchAir() {
   if (!isnan(v = jsonNumAfter(j, "us_aqi", cur))) airAqi = v;
   airAt = millis();
 }
-static void fetchCrypto(const char* sym, float& dst) {
-  String j = httpsGet(String("https://api.binance.com/api/v3/ticker/price?symbol=") + sym);
-  if (j.isEmpty()) return;
-  float v = jsonNumAfter(j, "price");
-  if (!isnan(v) && v > 0) { dst = v; cryptoAt = millis(); }
+// Crypto: primer data-api.binance.vision (publik, tanpa geo-block;
+// api.binance.com terblokir di sebagian wilayah termasuk Indonesia),
+// fallback CoinGecko simple/price. true bila BTC+ETH dua-duanya dapat.
+static bool fetchCryptoAll() {
+  float btc = NAN, eth = NAN;
+  int code = 0;
+  String j = httpsGet("https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT", &code);
+  cryptoHttp = code;
+  if (!j.isEmpty()) btc = jsonNumAfter(j, "price");
+  if (!isnan(btc) && btc > 0) {
+    j = httpsGet("https://data-api.binance.vision/api/v3/ticker/price?symbol=ETHUSDT", &code);
+    cryptoHttp = code;
+    if (!j.isEmpty()) eth = jsonNumAfter(j, "price");
+  }
+  if (isnan(btc) || btc <= 0 || isnan(eth) || eth <= 0) {
+    // Fallback CoinGecko: {"bitcoin":{"usd":N},"ethereum":{"usd":N}}
+    int cg = 0;
+    j = httpsGet("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum&vs_currencies=usd", &cg);
+    if (!j.isEmpty()) {
+      int bi = j.indexOf("\"bitcoin\"");
+      int ei = j.indexOf("\"ethereum\"");
+      float b2 = bi >= 0 ? jsonNumAfter(j, "usd", bi) : NAN;
+      float e2 = ei >= 0 ? jsonNumAfter(j, "usd", ei) : NAN;
+      if (!isnan(b2) && b2 > 0) btc = b2;
+      if (!isnan(e2) && e2 > 0) eth = e2;
+      if (!isnan(btc) && !isnan(eth)) cryptoHttp = cg;
+    } else {
+      cryptoErr = "binance.vision HTTP " + String(cryptoHttp) + ", coingecko HTTP " + String(cg);
+    }
+  }
+  bool ok = !isnan(btc) && btc > 0 && !isnan(eth) && eth > 0;
+  if (ok) {
+    cryptoBtc = btc; cryptoEth = eth; cryptoAt = millis();
+    cryptoErr = "";
+    Serial.println("CRYPTO_OK btc=" + String(btc, 2) + " eth=" + String(eth, 2) + " http=" + String(cryptoHttp));
+    addLog("crypto BTC " + moneyStr(btc) + " ETH " + moneyStr(eth));
+  } else {
+    if (cryptoErr.isEmpty() || cryptoErr == "belum fetch")
+      cryptoErr = "parse gagal / HTTP " + String(cryptoHttp);
+    Serial.println("CRYPTO_FAIL http=" + String(cryptoHttp) + " err=" + cryptoErr);
+    addLog("crypto gagal: " + cryptoErr);
+  }
+  return ok;
 }
 static void extPoll() {
   if (!wifiUp()) return;
@@ -447,14 +516,24 @@ static void extPoll() {
     wxNextMs = now + 15UL * 60 * 1000;
   }
   if ((int32_t)(now - cryptoNextMs) >= 0) {
-    extQueue |= 4 | 8;
-    cryptoNextMs = now + 5UL * 60 * 1000;
+    extQueue |= 4;  // cryptoNextMs diatur hasil fetch: sukses 5 mnt, gagal 60 dtk
+    cryptoNextMs = now + 60UL * 1000;  // jaga-jaga bila fetch terlewat
   }
   if (!extQueue) return;
-  if (extQueue & 1) { extQueue &= ~1; fetchWeather(); }
+  // Crypto didahulukan sampai pertama berhasil (prompt setelah WiFi konek),
+  // sesudah itu cuaca/udara jalan seperti biasa.
+  if ((extQueue & 4) && cryptoAt == 0) {
+    extQueue &= ~4;
+    bool ok = fetchCryptoAll();
+    cryptoNextMs = millis() + (ok ? 5UL * 60 * 1000 : 60UL * 1000);
+  }
+  else if (extQueue & 1) { extQueue &= ~1; fetchWeather(); }
   else if (extQueue & 2) { extQueue &= ~2; fetchAir(); }
-  else if (extQueue & 4) { extQueue &= ~4; fetchCrypto("BTCUSDT", cryptoBtc); }
-  else if (extQueue & 8) { extQueue &= ~8; fetchCrypto("ETHUSDT", cryptoEth); }
+  else if (extQueue & 4) {
+    extQueue &= ~4;
+    bool ok = fetchCryptoAll();
+    cryptoNextMs = millis() + (ok ? 5UL * 60 * 1000 : 60UL * 1000);
+  }
 }
 static void wxSaveConfig() {
   prefs.putFloat("wx_lat", wxLat);
@@ -486,12 +565,14 @@ static String airJson() {
 }
 static String cryptoJson() {
   return "{\"btc\":" + numOrNull(cryptoBtc, 2) + ",\"eth\":" + numOrNull(cryptoEth, 2) +
-    ",\"age_s\":" + String(cryptoAt ? (int)((millis() - cryptoAt) / 1000) : -1) + "}";
+    ",\"age_s\":" + String(cryptoAt ? (int)((millis() - cryptoAt) / 1000) : -1) +
+    ",\"http\":" + String(cryptoHttp) + ",\"err\":\"" + jsonEscape(cryptoErr) + "\"}";
 }
 
 static String jsonStatus() {
   String j = "{";
   j += "\"panel\":\"" + jsonEscape(cfgName) + "\",";
+  j += "\"board_name\":\"" + jsonEscape(cfgName) + "\",";
   j += "\"status\":\"" + state + "\",";
   j += "\"no_closed\":" + String(noClosed ? "true" : "false") + ",";
   j += "\"nc_closed\":" + String(ncClosed ? "true" : "false") + ",";
@@ -573,7 +654,7 @@ table{width:100%;border-collapse:collapse;margin-top:16px}td{padding:8px 4px;bor
 td:last-child{text-align:right;font-weight:600}
 a{color:#38bdf8}pre{background:#0f172a;padding:12px;border-radius:8px;overflow:auto;font-size:12px;max-height:180px}
 </style></head><body><div class="card">
-<h1>SPD Monitor</h1><div class="sub" id="panel">-</div>
+<h1 id="title">SPD Monitor</h1><div class="sub" id="panel">-</div>
 <div class="big" id="status">...</div>
 <table>
 <tr><td>Kontak NO (GPIO18)</td><td id="no">-</td></tr>
@@ -588,6 +669,8 @@ async function tick(){
  try{
   const s=await (await fetch('/api/status')).json();
   document.getElementById('panel').textContent=s.panel;
+  document.getElementById('title').textContent=s.panel||'SPD Monitor';
+  document.title=(s.panel||'SPD Monitor')+' — ESPScope';
   const el=document.getElementById('status');el.textContent=s.status;
   el.className='big '+(s.status=='SEHAT'?'sehat':s.status=='RUSAK'?'rusak':s.status=='PUTUS'?'putus':'error');
   document.getElementById('no').textContent=s.no_closed?'TERTUTUP':'terbuka';
@@ -961,7 +1044,8 @@ async function loadLayout(){
  }catch(e){if(!layoutRaw){layout=DEF;render();}}}
 async function poll(){
  try{const r=await fetch("/api/status");if(!r.ok)throw 0;
-  st=await r.json();$("off").style.display="none";update();
+  st=await r.json();$("off").style.display="none";
+  if(st.panel)document.title=st.panel+" — ESPScope Display";update();
  }catch(e){$("off").style.display="block";}}
 fit();render();loadLayout();poll();
 setInterval(poll,2000);setInterval(loadLayout,15000);setInterval(update,1000);
@@ -1012,8 +1096,8 @@ static void layoutRoutesLite() {
 static String configPage() {
   String h = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>";
   h += "<body style='font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:20px'>";
-  h += "<h2>Pengaturan SPD Monitor</h2><form method=POST action=/save>";
-  h += "Nama panel<br><input name=name value='" + cfgName + "' style='width:100%;padding:8px'><br><br>";
+  h += "<h2>Pengaturan " + htmlEscape(cfgName) + "</h2><form method=POST action=/save>";
+  h += "Nama board (muncul di alert Telegram, maks 32 karakter)<br><input name=name maxlength=32 value='" + htmlEscape(cfgName) + "' style='width:100%;padding:8px'><br><br>";
   h += "SSID WiFi<br><input name=ssid value='" + cfgSsid + "' style='width:100%;padding:8px'><br><br>";
   h += "Password WiFi<br><input name=pass type=password style='width:100%;padding:8px' placeholder='(kosongkan = tetap)'><br><br>";
   h += "Webhook URL (POST JSON saat status berubah, opsional)<br><input name=hook value='" + cfgWebhook + "' style='width:100%;padding:8px'><br><br>";
@@ -1593,7 +1677,7 @@ static String sensorRead() {
   return "SENSOR " + sensorJson();
 }
 static String mqttPayload() {
-  String j = "{\"panel\":\"" + cfgName + "\",\"status\":\"" + state + "\"";
+  String j = "{\"panel\":\"" + jsonEscape(cfgName) + "\",\"board_name\":\"" + jsonEscape(cfgName) + "\",\"status\":\"" + state + "\"";
   j += ",\"no_closed\":" + String(noClosed ? "true" : "false");
   j += ",\"nc_closed\":" + String(ncClosed ? "true" : "false");
   j += ",\"sensor\":" + sensorJson();
@@ -1683,13 +1767,15 @@ static void serialProvisionPoll() {
       if (line == "PING") {
         Serial.printf("PONG {\"chip\":\"ESP32-S3\",\"flash_mb\":%u,\"psram\":%s,"
                       "\"mac\":\"%s\",\"status\":\"%s\",\"ip\":\"%s\","
-                      "\"mdns\":\"espscope.local\"}\n",
+                      "\"mdns\":\"espscope.local\",\"panel\":\"%s\","
+                      "\"board_name\":\"%s\"}\n",
                       (unsigned)(ESP.getFlashChipSize() / 1048576),
                       psramFound() ? "true" : "false",
                       WiFi.macAddress().c_str(), state.c_str(),
                       (WiFi.status() == WL_CONNECTED ? WiFi.localIP()
                                                      : WiFi.softAPIP())
-                          .toString().c_str());
+                          .toString().c_str(),
+                      cfgName.c_str(), cfgName.c_str());
       } else if (line == "SCAN") {
         int n = WiFi.scanNetworks();
         Serial.printf("SCAN_BEGIN %d\n", n);
@@ -1803,6 +1889,12 @@ static void serialProvisionPoll() {
       } else if (line == "TGSTATUS") {
         Serial.println(String("TGSTATUS configured=") + (telegramConfigured() ? "yes" : "no") +
                        " chat=" + tgChatMasked());
+      } else if (line.startsWith("BOARDNAME\t") || line == "BOARDNAME") {
+        // BOARDNAME<tab>nama board (maks 32)
+        String err;
+        String nm = line.length() > 10 ? line.substring(10) : "";
+        if (setBoardName(nm, &err)) Serial.println("OK BOARDNAME " + cfgName);
+        else Serial.println("ERR BOARDNAME " + err);
       } else if (line == "STATUS") {
         Serial.println("STATUS " + jsonStatus());
       } else {
@@ -1952,9 +2044,26 @@ void setup() {
     server.send(200, "application/json",
       "{\"ok\":true,\"weather\":" + weatherJson() + "}");
   });
+  server.on("/api/board/name", HTTP_GET, []() {
+    server.send(200, "application/json",
+      "{\"ok\":true,\"name\":\"" + jsonEscape(cfgName) +
+      "\",\"panel\":\"" + jsonEscape(cfgName) + "\"}");
+  });
+  server.on("/api/board/name", HTTP_POST, []() {
+    String err;
+    if (!setBoardName(server.arg("name"), &err)) {
+      server.send(400, "application/json",
+        "{\"ok\":false,\"error\":\"" + jsonEscape(err) + "\"}");
+      return;
+    }
+    startMdns(cfgName, state);  // refresh TXT panel
+    server.send(200, "application/json",
+      "{\"ok\":true,\"name\":\"" + jsonEscape(cfgName) +
+      "\",\"panel\":\"" + jsonEscape(cfgName) + "\"}");
+  });
   server.on("/config", []() { server.send(200, "text/html", configPage()); });
   server.on("/save", HTTP_POST, []() {
-    prefs.putString("name", server.arg("name"));
+    setBoardName(server.arg("name"));  // invalid/kosong = nama lama tetap
     prefs.putString("ssid", server.arg("ssid"));
     if (!server.arg("pass").isEmpty()) prefs.putString("pass", server.arg("pass"));
     prefs.putString("hook", server.arg("hook"));

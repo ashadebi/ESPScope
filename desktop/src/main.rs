@@ -169,6 +169,7 @@ enum Msg {
     LayoutLiveResult(i32, Option<bool>, String),
     IpDetected(Option<(String, String)>, bool), // (ip, sumber), force
     LayoutImported(Result<ImportedLayout, String>),
+    BoardNameResult(Result<String, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -517,6 +518,9 @@ struct App {
     layout_live_msg: String,
     layout_backup: Option<(Vec<Vec<LayoutWidget>>, Vec<String>, String, String)>,
     layout_importing: bool,
+    board_name: String,
+    board_name_dirty: bool,
+    board_name_status: String,
     wx_city: String,
     wx_lat: String,
     wx_lon: String,
@@ -591,6 +595,9 @@ impl App {
             layout_live_msg: String::new(),
             layout_backup: None,
             layout_importing: false,
+            board_name: String::new(),
+            board_name_dirty: false,
+            board_name_status: String::new(),
             wx_city: "Surabaya".into(),
             wx_lat: "-7.2575".into(),
             wx_lon: "112.7521".into(),
@@ -848,6 +855,107 @@ impl App {
             };
             let _ = tx.send(Msg::ProvDone(msg));
         });
+    }
+
+    // Simpan nama board: HTTP POST /api/board/name, fallback USB serial
+    // BOARDNAME<tab>nama bila HTTP gagal dan port tersedia.
+    fn save_board_name(&mut self) {
+        let name = self.board_name.trim().to_string();
+        if name.is_empty() {
+            self.board_name_status = "Nama board tidak boleh kosong.".into();
+            return;
+        }
+        if name.chars().count() > 32 {
+            self.board_name_status = "Nama board maks 32 karakter.".into();
+            return;
+        }
+        self.board_name_status = "menyimpan nama board …".into();
+        let ip = self.ip.clone();
+        let port = self.port.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let body = format!("name={}", urlencode(&name));
+            let http_res: Result<String, String> = (|| {
+                let sa: std::net::SocketAddr = format!("{ip}:80").parse()
+                    .map_err(|_| format!("IP tidak valid: {ip}"))?;
+                let mut st = TcpStream::connect_timeout(&sa, Duration::from_secs(3))
+                    .map_err(|e| format!("gagal konek {ip}: {e}"))?;
+                let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+                let req = format!(
+                    "POST /api/board/name HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body);
+                st.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+                let mut resp = String::new();
+                let _ = st.read_to_string(&mut resp);
+                let json = resp.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+                if json.contains("\"ok\":true") {
+                    let n = json_str(&json, "name");
+                    Ok(if n.is_empty() { name.clone() } else { n })
+                } else {
+                    let e = json_str(&json, "error");
+                    Err(if e.is_empty() { format!("respon board: {json}") } else { e })
+                }
+            })();
+            let res = match http_res {
+                Ok(n) => Ok(n),
+                Err(http_err) => {
+                    // fallback USB serial
+                    if port.is_empty() {
+                        Err(http_err)
+                    } else {
+                        match serialport::new(&port, 115200)
+                            .timeout(Duration::from_millis(400)).open() {
+                            Ok(mut sp) => {
+                                std::thread::sleep(Duration::from_millis(300));
+                                let clean = name.replace('\t', " ").replace('\n', " ");
+                                let _ = sp.write_all(format!("BOARDNAME\t{clean}\n").as_bytes());
+                                let _ = sp.flush();
+                                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                                let mut acc = String::new();
+                                let mut buf = [0u8; 512];
+                                let mut out = Err(format!("{http_err}; USB: tidak ada balasan"));
+                                while std::time::Instant::now() < deadline {
+                                    match sp.read(&mut buf) {
+                                        Ok(n) if n > 0 => {
+                                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                            if acc.contains("OK BOARDNAME") { out = Ok(name.clone()); break; }
+                                            if acc.contains("ERR BOARDNAME") {
+                                                out = Err(acc.lines().find(|l| l.contains("ERR BOARDNAME"))
+                                                    .unwrap_or("ERR BOARDNAME").trim().to_string());
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                out
+                            }
+                            Err(e) => Err(format!("{http_err}; USB gagal buka {port}: {e}")),
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(Msg::BoardNameResult(res));
+        });
+    }
+
+    fn board_name_form(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Nama board:");
+            if ui.add(egui::TextEdit::singleline(&mut self.board_name)
+                .desired_width(220.0)
+                .hint_text("mis. Panel Gudang / Pompa Timur")).changed() {
+                self.board_name_dirty = true;
+            }
+            if ui.button("Simpan nama ke board").clicked() {
+                self.save_board_name();
+            }
+            ui.weak(format!("{}/32", self.board_name.trim().chars().count()));
+        });
+        ui.weak("Nama ini muncul di alert Telegram, dashboard, dan Display Mode — biar ketahuan alert dari board mana.");
+        if !self.board_name_status.is_empty() {
+            ui.monospace(&self.board_name_status);
+        }
     }
 
     fn run_pio(&mut self, upload: bool) {
@@ -1216,7 +1324,21 @@ impl eframe::App for App {
                             self.ip_source = "(dari board)".into();
                         }
                     }
+                    if s.ok && !s.panel.is_empty() && !self.board_name_dirty {
+                        self.board_name = s.panel.clone();
+                    }
                     self.status = s;
+                }
+                Msg::BoardNameResult(res) => {
+                    match res {
+                        Ok(name) => {
+                            self.board_name = name.clone();
+                            self.board_name_dirty = false;
+                            self.status.panel = name.clone();
+                            self.board_name_status = format!("Nama board tersimpan: {name}");
+                        }
+                        Err(e) => self.board_name_status = format!("Gagal simpan nama board: {e}"),
+                    }
                 }
                 Msg::IpDetected(found, force) => {
                     self.ip_detecting = false;
@@ -1258,6 +1380,9 @@ impl eframe::App for App {
                             || self.layout_live_msg.starts_with("alamat")
                             || self.layout_live_msg.starts_with("respon") {
                             self.layout_live_msg.clear();
+                        }
+                        if !s.panel.is_empty() && !self.board_name_dirty {
+                            self.board_name = s.panel.clone();
                         }
                         self.status = s;
                     } else if !s.err.is_empty() {
@@ -1346,6 +1471,7 @@ impl eframe::App for App {
                         self.start_polling();
                     }
                 });
+                self.board_name_form(ui);
                 ui.horizontal(|ui| {
                     if ui.button("🖥 Buka Display Mode (TV/HDMI)").clicked() {
                         let url = format!("http://{}/display", self.ip.trim());
@@ -2854,7 +2980,8 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 // ringkasan konfigurasi saat ini (dari form di bawah)
                 let cfg_summary = format!(
-                    "Ringkasan: token {} · chat ID {} · pin GPIO dipantau {} · sensor {} {} {}",
+                    "Ringkasan: board {} · token {} · chat ID {} · pin GPIO dipantau {} · sensor {} {} {}",
+                    if self.board_name.trim().is_empty() { "(belum terdeteksi)" } else { self.board_name.trim() },
                     if self.tg_token.trim().is_empty() { "(belum diisi)" } else { "terisi" },
                     if self.tg_chat.trim().is_empty() { "(belum diisi)" } else { self.tg_chat.trim() },
                     self.tg_gpio_pin.trim(), self.tg_sensor_bind,
