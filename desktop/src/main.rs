@@ -36,6 +36,7 @@ enum Msg {
     LayoutPoll(Status),
     LayoutLiveResult(i32, Option<bool>, String),
     IpDetected(Option<(String, String)>, bool), // (ip, sumber), force
+    LayoutImported(Result<ImportedLayout, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -62,6 +63,7 @@ struct LayoutWidget {
     action_pin: i32,       // gpio.toggle / gpio.set
     action_value: i32,     // gpio.set 0/1
     min: f32, max: f32,    // gauge
+    unit: String,          // satuan gauge/value, mis. "C" "%"
     font_size: i32,        // px ruang desain 320x240; 0 = auto proporsional
     color: String,         // warna teks "#RRGGBB"; kosong = ikut tema
     bg_color: String,      // warna latar widget; kosong = ikut tema
@@ -73,7 +75,7 @@ fn lw(kind: &str, label: &str, bind: &str, x: f32, y: f32, w: f32, h: f32) -> La
         kind: kind.into(), label: label.into(), bind: bind.into(),
         x, y, w, h,
         action: String::new(), action_target: String::new(),
-        action_pin: 4, action_value: 1, min: 0.0, max: 100.0,
+        action_pin: 4, action_value: 1, min: 0.0, max: 100.0, unit: String::new(),
         font_size: 0, color: String::new(), bg_color: String::new(),
         accent: String::new(), switch_on: false,
     }
@@ -235,6 +237,9 @@ fn build_layout_json(theme: &str, bg: &str, names: &[String], screens: &[Vec<Lay
             if w.kind == "gauge" {
                 s += &format!(",\"min\":{},\"max\":{}", w.min, w.max);
             }
+            if !w.unit.is_empty() {
+                s += &format!(",\"unit\":\"{}\"", json_escape(&w.unit));
+            }
             if w.font_size > 0 {
                 s += &format!(",\"font_size\":{}", w.font_size.clamp(8, 72));
             }
@@ -353,6 +358,8 @@ struct App {
     layout_live_last: std::time::Instant,
     layout_live_connected: bool,
     layout_live_msg: String,
+    layout_backup: Option<(Vec<Vec<LayoutWidget>>, Vec<String>, String, String)>,
+    layout_importing: bool,
 }
 
 impl App {
@@ -422,6 +429,8 @@ impl App {
             layout_live_last: std::time::Instant::now() - Duration::from_secs(10),
             layout_live_connected: false,
             layout_live_msg: String::new(),
+            layout_backup: None,
+            layout_importing: false,
         };
         app.refresh_ports();
         app.start_ip_detect(false); // auto-detect IP board di background
@@ -1105,6 +1114,32 @@ impl eframe::App for App {
                     }
                     self.layout_live_msg = msg;
                     self.layout_live_last = std::time::Instant::now() - Duration::from_secs(10);
+                }
+                Msg::LayoutImported(res) => {
+                    self.layout_importing = false;
+                    match res {
+                        Ok(imp) => {
+                            self.layout_backup = Some((
+                                self.layout_screens.clone(),
+                                self.layout_screen_names.clone(),
+                                self.layout_theme.clone(),
+                                self.layout_bg.clone(),
+                            ));
+                            let nw: usize = imp.screens.iter().map(|w| w.len()).sum();
+                            self.layout_screens = imp.screens;
+                            self.layout_screen_names = imp.names;
+                            self.layout_theme = imp.theme;
+                            self.layout_bg = imp.bg;
+                            self.layout_screen = 0;
+                            self.layout_sel = None;
+                            self.layout_status = format!(
+                                "layout dari board dimuat: {} screen, {} widget{}",
+                                self.layout_screens.len(), nw,
+                                if imp.warnings > 0 { format!(" ({} widget tak dikenal jadi teks)", imp.warnings) } else { String::new() }
+                            );
+                        }
+                        Err(e) => self.layout_status = format!("gagal ambil layout dari board: {e}"),
+                    }
                 }
                 Msg::FlashDone(ok) => {
                     self.flashing = false;
@@ -1883,6 +1918,26 @@ impl eframe::App for App {
                             let _ = tx.send(Msg::ProvDone(msg));
                         });
                     }
+                    if ui.add_enabled(!self.layout_importing, egui::Button::new("📥 Ambil layout dari board").min_size(egui::vec2(200.0, 34.0))).clicked() {
+                        let ip = self.ip.trim().to_string();
+                        let tx = self.tx.clone();
+                        self.layout_importing = true;
+                        self.layout_status = format!("mengambil layout dari {ip} …");
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Msg::LayoutImported(fetch_layout(&ip)));
+                        });
+                    }
+                    if self.layout_backup.is_some() && ui.button("↩ Kembalikan layout sebelum impor").clicked() {
+                        if let Some((screens, names, theme, bg)) = self.layout_backup.take() {
+                            self.layout_screens = screens;
+                            self.layout_screen_names = names;
+                            self.layout_theme = theme;
+                            self.layout_bg = bg;
+                            self.layout_screen = 0;
+                            self.layout_sel = None;
+                            self.layout_status = "layout sebelum impor dikembalikan".into();
+                        }
+                    }
                     if ui.button("💾 Simpan layout.json").clicked() {
                         let fixed = clamp_layout(&mut self.layout_screens);
                         let json = build_layout_json(&self.layout_theme, &self.layout_bg, &self.layout_screen_names, &self.layout_screens);
@@ -2089,6 +2144,10 @@ impl eframe::App for App {
                     let mut used_left: Vec<usize> = Vec::new();
                     let mut used_right: Vec<usize> = Vec::new();
                     let mut fallback_y = board_rect.top() + 24.0;
+                    // Y label ujung-board yang sudah dipakai per sisi, untuk
+                    // stagger supaya label pin berdekatan tidak tumpang tindih.
+                    let mut label_ys_left: Vec<f32> = Vec::new();
+                    let mut label_ys_right: Vec<f32> = Vec::new();
 
                     for (i, a) in design.assigned.iter().enumerate() {
                         let left = i % 2 == 0;
@@ -2157,8 +2216,18 @@ impl eframe::App for App {
                             } else {
                                 egui::pos2(crect.left(), from_y)
                             };
-                            // cari posisi pin fisik di board (GPIO4 -> label "4")
-                            let want = gpio.trim_start_matches("GPIO");
+                            // cari posisi pin fisik di board: label assignment
+                            // "GPIO11 (MOSI)" -> pin fisik "11"; "3V3"/"GND" apa adanya.
+                            // (Bug lama: want="11 (MOSI)" tidak pernah cocok,
+                            //  kabel SPI jatuh ke posisi fallback berurutan.)
+                            let want_owned: String = match gpio.strip_prefix("GPIO") {
+                                Some(rest) => rest
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_digit())
+                                    .collect(),
+                                None => gpio.clone(),
+                            };
+                            let want = want_owned.as_str();
                             let find_pin = |pins: &[&str], used: &[usize]| -> Option<usize> {
                                 pins.iter()
                                     .enumerate()
@@ -2293,16 +2362,40 @@ impl eframe::App for App {
                             draw_label(
                                 &painter,
                                 egui::pos2(
-                                    if left { from.x + 6.0 } else { from.x - 6.0 },
-                                    from.y - 9.0,
+                                    if left {
+                                        from.x + 6.0 + (wi % 2) as f32 * 26.0
+                                    } else {
+                                        from.x - 6.0 - (wi % 2) as f32 * 26.0
+                                    },
+                                    from.y - 8.0,
                                 ),
                                 if left { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
                                 pin,
                                 color,
                             );
+                            // Stagger label ujung board: geser ke bawah sampai
+                            // berjarak >=14px dari label lain di sisi yang sama
+                            // (pin LCD 10-15 berurutan rapat di tepi board).
+                            let label_side_left = align == egui::Align2::RIGHT_CENTER;
+                            let taken = if label_side_left {
+                                &mut label_ys_left
+                            } else {
+                                &mut label_ys_right
+                            };
+                            let mut ly = label_pos.y - 9.0;
+                            for _ in 0..40 {
+                                if taken.iter().all(|&y| (y - ly).abs() >= 14.0) {
+                                    break;
+                                }
+                                ly += 14.0;
+                                if ly > board_rect.bottom() - 6.0 {
+                                    ly = board_rect.top() + 10.0;
+                                }
+                            }
+                            taken.push(ly);
                             draw_label(
                                 &painter,
-                                egui::pos2(label_pos.x, label_pos.y - 9.0),
+                                egui::pos2(label_pos.x, ly),
                                 align,
                                 gpio,
                                 color,
@@ -2696,4 +2789,301 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(App::new()))),
     )
+}
+
+// ---------- impor layout dari board ----------
+struct ImportedLayout {
+    screens: Vec<Vec<LayoutWidget>>,
+    names: Vec<String>,
+    theme: String,
+    bg: String,
+    warnings: usize,
+}
+
+#[derive(Clone, Debug)]
+enum JVal { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<JVal>), Obj(Vec<(String, JVal)>) }
+impl JVal {
+    fn get(&self, k: &str) -> Option<&JVal> {
+        if let JVal::Obj(m) = self { m.iter().find(|(key, _)| key == k).map(|(_, v)| v) } else { None }
+    }
+    fn as_str(&self) -> Option<&str> { if let JVal::Str(s) = self { Some(s) } else { None } }
+    fn as_f32(&self) -> Option<f32> { if let JVal::Num(n) = self { Some(*n as f32) } else { None } }
+    fn as_arr(&self) -> Option<&Vec<JVal>> { if let JVal::Arr(a) = self { Some(a) } else { None } }
+}
+
+struct JParser<'a> { b: &'a [u8], i: usize }
+impl<'a> JParser<'a> {
+    fn ws(&mut self) { while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; } }
+    fn parse(&mut self) -> Result<JVal, String> {
+        self.ws();
+        let v = self.value()?;
+        self.ws();
+        if self.i != self.b.len() { return Err(format!("sisa data di posisi {}", self.i)); }
+        Ok(v)
+    }
+    fn value(&mut self) -> Result<JVal, String> {
+        self.ws();
+        match self.b.get(self.i) {
+            Some(b'{') => {
+                self.i += 1;
+                let mut m = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b'}') { self.i += 1; return Ok(JVal::Obj(m)); }
+                loop {
+                    self.ws();
+                    let k = match self.value()? { JVal::Str(s) => s, _ => return Err("kunci objek bukan string".into()) };
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') { return Err("diharapkan ':'".into()); }
+                    self.i += 1;
+                    let v = self.value()?;
+                    m.push((k, v));
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => { self.i += 1; }
+                        Some(b'}') => { self.i += 1; break; }
+                        _ => return Err("diharapkan ',' atau '}'".into()),
+                    }
+                }
+                Ok(JVal::Obj(m))
+            }
+            Some(b'[') => {
+                self.i += 1;
+                let mut a = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b']') { self.i += 1; return Ok(JVal::Arr(a)); }
+                loop {
+                    a.push(self.value()?);
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => { self.i += 1; }
+                        Some(b']') => { self.i += 1; break; }
+                        _ => return Err("diharapkan ',' atau ']'".into()),
+                    }
+                }
+                Ok(JVal::Arr(a))
+            }
+            Some(b'"') => Ok(JVal::Str(self.string()?)),
+            Some(b't') => { self.lit("true")?; Ok(JVal::Bool(true)) }
+            Some(b'f') => { self.lit("false")?; Ok(JVal::Bool(false)) }
+            Some(b'n') => { self.lit("null")?; Ok(JVal::Null) }
+            Some(_) => self.number(),
+            None => Err("JSON kosong/terpotong".into()),
+        }
+    }
+    fn lit(&mut self, s: &str) -> Result<(), String> {
+        if self.b[self.i..].starts_with(s.as_bytes()) { self.i += s.len(); Ok(()) }
+        else { Err(format!("literal tidak valid di posisi {}", self.i)) }
+    }
+    fn number(&mut self) -> Result<JVal, String> {
+        let start = self.i;
+        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') { self.i += 1; }
+        std::str::from_utf8(&self.b[start..self.i]).ok()
+            .and_then(|t| t.parse::<f64>().ok())
+            .map(JVal::Num)
+            .ok_or_else(|| format!("angka tidak valid di posisi {start}"))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        // self.b[self.i] == '"'
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.b.get(self.i) {
+                None => return Err("string tidak tertutup".into()),
+                Some(b'"') => { self.i += 1; break; }
+                Some(b'\\') => {
+                    self.i += 1;
+                    match self.b.get(self.i) {
+                        Some(b'n') => out.push('\n'),
+                        Some(b'r') => out.push('\r'),
+                        Some(b't') => out.push('\t'),
+                        Some(b'b') => out.push('\u{8}'),
+                        Some(b'f') => out.push('\u{c}'),
+                        Some(b'u') => {
+                            let hex = |p: &JParser| -> Result<u32, String> {
+                                let h = p.b.get(p.i + 1..p.i + 5).ok_or("escape \\u terpotong")?;
+                                u32::from_str_radix(std::str::from_utf8(h).map_err(|_| "escape \\u rusak")?, 16)
+                                    .map_err(|_| "escape \\u rusak".to_string())
+                            };
+                            let mut cp = hex(self)?;
+                            self.i += 4;
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.b.get(self.i + 1) == Some(&b'\\')
+                                && self.b.get(self.i + 2) == Some(&b'u') {
+                                self.i += 2;
+                                let lo = hex(self)?;
+                                self.i += 4;
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.saturating_sub(0xDC00));
+                            }
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        Some(&c) => out.push(c as char),
+                        None => return Err("escape terpotong".into()),
+                    }
+                    self.i += 1;
+                }
+                Some(_) => {
+                    // salin satu char UTF-8 utuh
+                    let rest = std::str::from_utf8(&self.b[self.i..]).map_err(|_| "UTF-8 rusak")?;
+                    let ch = rest.chars().next().ok_or("string terpotong")?;
+                    out.push(ch);
+                    self.i += ch.len_utf8();
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn parse_widget(v: &JVal, warnings: &mut usize) -> LayoutWidget {
+    let kind_raw = v.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+    let known = ["text", "value", "clock", "gauge", "button", "switch"];
+    let kind = if known.contains(&kind_raw) { kind_raw } else { *warnings += 1; "text" };
+    let mut w = lw(
+        kind,
+        v.get("label").and_then(|t| t.as_str()).unwrap_or(""),
+        v.get("bind").and_then(|t| t.as_str()).unwrap_or(""),
+        v.get("x").and_then(|t| t.as_f32()).unwrap_or(10.0),
+        v.get("y").and_then(|t| t.as_f32()).unwrap_or(10.0),
+        v.get("w").and_then(|t| t.as_f32()).unwrap_or(140.0),
+        v.get("h").and_then(|t| t.as_f32()).unwrap_or(52.0),
+    );
+    if !known.contains(&kind_raw) && w.label.is_empty() {
+        w.label = format!("({kind_raw}?)");
+    }
+    w.min = v.get("min").and_then(|t| t.as_f32()).unwrap_or(0.0);
+    w.max = v.get("max").and_then(|t| t.as_f32()).unwrap_or(100.0);
+    w.unit = v.get("unit").and_then(|t| t.as_str()).unwrap_or("").into();
+    w.font_size = v.get("font_size").and_then(|t| t.as_f32()).unwrap_or(0.0) as i32;
+    for (key, dst) in [("color", &mut w.color), ("bg_color", &mut w.bg_color), ("accent", &mut w.accent)] {
+        if let Some(c) = v.get(key).and_then(|t| t.as_str()) {
+            if hex_color(c).is_some() { *dst = c.trim().into(); }
+        }
+    }
+    if let Some(a) = v.get("action") {
+        if let Some(name) = a.get("action").and_then(|t| t.as_str()) {
+            w.action = name.into();
+            w.action_target = a.get("target").and_then(|t| t.as_str())
+                .or_else(|| a.get("topic").and_then(|t| t.as_str()))
+                .unwrap_or("").into();
+            if let Some(pin) = a.get("pin").and_then(|t| t.as_f32()) { w.action_pin = pin as i32; }
+            if let Some(val) = a.get("value").and_then(|t| t.as_f32()) { w.action_value = val as i32; }
+        } else if matches!(a.get("backlight"), Some(JVal::Bool(true))) {
+            w.action = "backlight.toggle".into(); // format lama v1
+        }
+    }
+    if w.kind == "switch" && w.action.is_empty() { w.action = "gpio.toggle".into(); }
+    w
+}
+
+fn parse_layout_json(text: &str) -> Result<ImportedLayout, String> {
+    let root = JParser { b: text.as_bytes(), i: 0 }.parse()?;
+    let theme = root.get("theme").and_then(|t| t.as_str()).unwrap_or("dark").to_string();
+    let bg = root.get("bg_color").and_then(|t| t.as_str())
+        .filter(|c| hex_color(c).is_some()).unwrap_or("").to_string();
+    let mut warnings = 0usize;
+    let (screens, names) = if let Some(arr) = root.get("screens").and_then(|t| t.as_arr()) {
+        if arr.is_empty() { return Err("layout board tidak punya screen".into()); }
+        let mut screens = Vec::new();
+        let mut names = Vec::new();
+        for (i, sc) in arr.iter().enumerate() {
+            names.push(sc.get("name").and_then(|t| t.as_str())
+                .or_else(|| sc.get("id").and_then(|t| t.as_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Screen {}", i + 1)));
+            let widgets = sc.get("widgets").and_then(|t| t.as_arr())
+                .map(|ws| ws.iter().map(|w| parse_widget(w, &mut warnings)).collect())
+                .unwrap_or_default();
+            screens.push(widgets);
+        }
+        (screens, names)
+    } else if let Some(ws) = root.get("widgets").and_then(|t| t.as_arr()) {
+        (vec![ws.iter().map(|w| parse_widget(w, &mut warnings)).collect()],
+         vec!["Utama".into()])
+    } else {
+        return Err("format layout tidak dikenal (tidak ada screens/widgets)".into());
+    };
+    Ok(ImportedLayout { screens, names, theme, bg, warnings })
+}
+
+fn fetch_layout(ip: &str) -> Result<ImportedLayout, String> {
+    let sa: std::net::SocketAddr = format!("{ip}:80").parse()
+        .map_err(|_| format!("IP tidak valid: {ip}"))?;
+    let mut st = TcpStream::connect_timeout(&sa, Duration::from_secs(3))
+        .map_err(|e| format!("gagal konek {ip}: {e}"))?;
+    let _ = st.set_read_timeout(Some(Duration::from_secs(4)));
+    let req = format!("GET /layout HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
+    st.write_all(req.as_bytes()).map_err(|e| format!("gagal kirim request: {e}"))?;
+    let mut body = String::new();
+    st.read_to_string(&mut body).map_err(|e| format!("gagal baca respon: {e}"))?;
+    let (head, json) = body.split_once("\r\n\r\n").ok_or("respon board tidak valid")?;
+    if !head.contains(" 200") {
+        return Err(format!("board balas: {}", head.lines().next().unwrap_or("?")));
+    }
+    parse_layout_json(json.trim())
+}
+
+#[cfg(test)]
+mod layout_import_tests {
+    use super::*;
+
+    #[test]
+    fn parse_v2_switch_colors_font() {
+        let j = r##"{"version":2,"theme":"light","bg_color":"#101820","screens":[
+          {"id":"utama","name":"Utama","widgets":[
+            {"type":"switch","x":220,"y":10,"w":45,"h":52,"label":"pompa","font_size":14,
+             "color":"#ffffff","bg_color":"#223344","accent":"#22cc88",
+             "action":{"action":"gpio.toggle","pin":4}},
+            {"type":"gauge","x":10,"y":44,"w":145,"h":76,"label":"Suhu","bind":"sensor.temp",
+             "min":0,"max":50,"unit":"C"},
+            {"type":"button","x":10,"y":192,"w":145,"h":40,"label":"Layar",
+             "action":{"action":"screen.goto","target":"sensor"}},
+            {"type":"chart","x":0,"y":0,"w":100,"h":40,"label":"Grafik"}
+          ]},
+          {"id":"sensor","name":"Sensor","widgets":[]}
+        ],"automations":[]}"##;
+        let imp = parse_layout_json(j).unwrap();
+        assert_eq!(imp.theme, "light");
+        assert_eq!(imp.bg, "#101820");
+        assert_eq!(imp.names, vec!["Utama", "Sensor"]);
+        assert_eq!(imp.warnings, 1); // chart -> text
+        let sw = &imp.screens[0][0];
+        assert_eq!(sw.kind, "switch");
+        assert_eq!(sw.label, "pompa");
+        assert_eq!(sw.action_pin, 4);
+        assert_eq!(sw.font_size, 14);
+        assert_eq!(sw.color, "#ffffff");
+        assert_eq!(sw.accent, "#22cc88");
+        let g = &imp.screens[0][1];
+        assert_eq!((g.min, g.max, g.unit.as_str()), (0.0, 50.0, "C"));
+        assert_eq!(imp.screens[0][2].action_target, "sensor");
+        assert_eq!(imp.screens[0][3].kind, "text");
+    }
+
+    #[test]
+    fn parse_v1_widgets() {
+        let j = r#"{"theme":"dark","widgets":[
+          {"type":"value","x":10,"y":44,"w":300,"h":64,"label":"Status","bind":"spd.status"},
+          {"type":"button","x":10,"y":180,"w":145,"h":48,"label":"BL","action":{"backlight":true}}
+        ]}"#;
+        let imp = parse_layout_json(j).unwrap();
+        assert_eq!(imp.screens.len(), 1);
+        assert_eq!(imp.screens[0][0].bind, "spd.status");
+        assert_eq!(imp.screens[0][1].action, "backlight.toggle");
+    }
+
+    #[test]
+    fn roundtrip_build_parse() {
+        let screens = vec![vec![{
+            let mut w = lw("switch", "teras", "", 265.0, 10.0, 45.0, 52.0);
+            w.action = "gpio.toggle".into();
+            w.action_pin = 5;
+            w.color = "#ff88cc".into();
+            w
+        }]];
+        let json = build_layout_json("dark", "", &["Utama".into()], &screens);
+        let imp = parse_layout_json(&json).unwrap();
+        assert_eq!(imp.screens[0][0].label, "teras");
+        assert_eq!(imp.screens[0][0].action_pin, 5);
+        assert_eq!(imp.screens[0][0].color, "#ff88cc");
+    }
 }

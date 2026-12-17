@@ -14,6 +14,9 @@ pub enum PinKind {
 pub struct PinNeed {
     pub name: &'static str,
     pub kind: PinKind,
+    /// Pin tetap yang diinginkan (mis. wiring firmware LCD di ESP32-S3).
+    /// Designer menghormatinya bila board mendukung & pin bebas.
+    pub preferred_gpio: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -31,7 +34,10 @@ pub struct Component {
 }
 
 const fn p(name: &'static str, kind: PinKind) -> PinNeed {
-    PinNeed { name, kind }
+    PinNeed { name, kind, preferred_gpio: None }
+}
+const fn pp(name: &'static str, kind: PinKind, gpio: u8) -> PinNeed {
+    PinNeed { name, kind, preferred_gpio: Some(gpio) }
 }
 use PinKind::*;
 
@@ -189,12 +195,12 @@ pub const COMPONENTS: &[Component] = &[
         lib:"MFRC522", snippet:"mfrc522.PCD_Init();" , pin_order:"SDA(CS) · SCK · MOSI · MISO · IRQ · GND · RST · 3.3V (RC522, JANGAN 5V)" },
     // ---------- Display ----------
     Component { id:"lcd-ili9341", name:"LCD TFT 2.8\" ILI9341 SPI 320x240", category:"Display",
-        pins:&[p("MOSI",Spi),p("SCK",Spi),p("MISO",Spi),p("CS",Spi),p("DC",DigitalOut),p("RST",DigitalOut),p("BL",DigitalOut)], vcc:"3V3", current_ma:120,
-        note:"Backlight via transistor bila arus BL besar. Layout PanelForge didukung firmware SPD env LCD.",
+        pins:&[pp("MOSI",Spi,11),pp("SCK",Spi,12),pp("MISO",Spi,13),pp("CS",Spi,10),pp("DC",DigitalOut,14),pp("RST",DigitalOut,21),pp("BL",DigitalOut,48),pp("T_CS",DigitalOut,15)], vcc:"3V3", current_ma:120,
+        note:"Pin tetap sesuai firmware ESPScope di ESP32-S3 (MOSI11 SCK12 MISO13 CS10 DC14 RST21 BL48). Touch XPT2046: T_CS GPIO15, T_CLK/T_DIN/T_DO berbagi bus SPI LCD (SCK/MOSI/MISO), T_IRQ tidak wajib. Backlight via transistor bila arus BL besar.",
         lib:"TFT_eSPI", snippet:"tft.init(); tft.setRotation(1);" , pin_order:"VCC · GND · CS · RESET · DC · SDI(MOSI) · SCK · LED(BL) · SDO(MISO) | Touch: T_CLK · T_CS · T_DIN · T_DO · T_IRQ" },
     Component { id:"lcd-st7789", name:"LCD TFT ST7789 SPI", category:"Display",
-        pins:&[p("MOSI",Spi),p("SCK",Spi),p("MISO",Spi),p("CS",Spi),p("DC",DigitalOut),p("RST",DigitalOut),p("BL",DigitalOut)], vcc:"3V3", current_ma:100,
-        note:"Banyak panel ST7789 tanpa CS/MISO (4-wire). Cek pinout penjual.",
+        pins:&[pp("MOSI",Spi,11),pp("SCK",Spi,12),pp("MISO",Spi,13),pp("CS",Spi,10),pp("DC",DigitalOut,14),pp("RST",DigitalOut,21),pp("BL",DigitalOut,48)], vcc:"3V3", current_ma:100,
+        note:"Pin tetap sesuai firmware ESPScope di ESP32-S3 (MOSI11 SCK12 MISO13 CS10 DC14 RST21 BL48). Banyak panel ST7789 tanpa CS/MISO (4-wire). Cek pinout penjual.",
         lib:"TFT_eSPI", snippet:"tft.init(); tft.setRotation(1);" , pin_order:"GND · VCC · SCL(SCK) · SDA(MOSI) · RES · DC · CS · BLK (modul umum)" },
     Component { id:"oled", name:"OLED SSD1306 0.96\" I2C", category:"Display",
         pins:&[p("SDA",I2c),p("SCL",I2c)], vcc:"3V3", current_ma:20,

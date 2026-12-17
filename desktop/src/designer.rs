@@ -34,6 +34,36 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
         used.push(board.spi.2);
     }
 
+    // Pin preferensi (wiring tetap firmware, mis. LCD di ESP32-S3) dicadangkan
+    // di depan supaya komponen lain tidak merebutnya. Hanya berlaku di board
+    // ESP32-S3: di chip lain nomor GPIO yang sama bisa pin flash/strapping.
+    let honor_preferred = board.chip == "ESP32-S3";
+    let mut reserved_preferred: Vec<u8> = Vec::new();
+    if honor_preferred {
+        for comp in chosen {
+            for pin in comp.pins {
+                if let Some(g) = pin.preferred_gpio {
+                    // Pin bus SPI cocok dengan SPI bawaan board = terpenuhi
+                    // walau tidak ada di daftar GPIO bebas (board display).
+                    let bus_match = matches!(
+                        (pin.name, g),
+                        ("MOSI", x) if x == board.spi.0
+                    ) || matches!(("SCK", g), ("SCK", x) if x == board.spi.1)
+                        || matches!(("MISO", g), ("MISO", x) if x == board.spi.2);
+                    if (board.gpio.contains(&g) || bus_match)
+                        && !reserved_preferred.contains(&g)
+                    {
+                        reserved_preferred.push(g);
+                        if !used.contains(&g) {
+                            used.push(g);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut claimed_preferred: Vec<u8> = Vec::new();
+
     let mut next_free = |used: &mut Vec<u8>, prefer_adc: bool| -> Option<u8> {
         let pool: Vec<u8> = if prefer_adc {
             board.adc1.iter().cloned().chain(board.gpio.iter().cloned()).collect()
@@ -69,7 +99,36 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
         };
         let mut pins = Vec::new();
         for pin in comp.pins {
-            let label = match pin.kind {
+            // Pin preferensi: pakai persis bila board S3 punya pin itu dan
+            // belum diklaim instance lain; selain itu fallback auto-assign
+            // + peringatan (diagram/list/export semua membaca hasil ini).
+            let preferred_label: Option<String> = match pin.preferred_gpio {
+                Some(g) if honor_preferred && reserved_preferred.contains(&g)
+                    && !claimed_preferred.contains(&g) =>
+                {
+                    claimed_preferred.push(g);
+                    Some(match pin.kind {
+                        PinKind::Spi => match pin.name {
+                            "MOSI" => format!("GPIO{g} (MOSI)"),
+                            "SCK" => format!("GPIO{g} (SCK)"),
+                            "MISO" => format!("GPIO{g} (MISO)"),
+                            _ => format!("GPIO{g} (CS)"),
+                        },
+                        _ => format!("GPIO{g}"),
+                    })
+                }
+                Some(g) if honor_preferred => {
+                    warnings.push(format!(
+                        "{} pin {}: GPIO{} (pin tetap firmware) tidak tersedia di {} — dipakai pin pengganti, sesuaikan wiring/firmware",
+                        comp.name, pin.name, g, board.name
+                    ));
+                    None
+                }
+                _ => None,
+            };
+            let label = if let Some(l) = preferred_label {
+                l
+            } else { match pin.kind {
                 PinKind::I2c => {
                     if pin.name == "SDA" {
                         format!("GPIO{} (SDA)", board.i2c.0)
@@ -110,7 +169,7 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
                         "KEHABISAN PIN".into()
                     }
                 },
-            };
+            } };
             pins.push((pin.name.to_string(), label));
         }
         assigned.push(Assigned { comp: comp.clone(), instance: n, pins });
@@ -286,4 +345,94 @@ pub fn sketch(
     }
     s += "  // provisioning serial: PING / SCAN / WIFI<tab>ssid<tab>pass\n  static String line;\n  while (Serial.available()) {\n    char c = Serial.read();\n    if (c == '\\n') {\n      line.trim();\n      if (line == \"PING\") Serial.println(\"PONG {\\\"chip\\\":\\\"ESP32\\\"}\");\n      else if (line == \"SCAN\") {\n        int n = WiFi.scanNetworks();\n        Serial.printf(\"SCAN_BEGIN %d\\n\", n);\n        for (int i = 0; i < n; i++) Serial.printf(\"AP\\t%s\\t%d\\t%d\\n\", WiFi.SSID(i).c_str(), WiFi.RSSI(i), (int)WiFi.encryptionType(i));\n        Serial.println(\"SCAN_END\");\n      } else if (line.startsWith(\"WIFI\\t\")) {\n        int t = line.indexOf('\\t', 5);\n        cfgSsid = line.substring(5, t); cfgPass = line.substring(t + 1);\n        prefs.putString(\"ssid\", cfgSsid); prefs.putString(\"pass\", cfgPass);\n        WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());\n        Serial.println(\"WIFI_SAVED \" + cfgSsid);\n      }\n      line = \"\";\n    } else line += c;\n  }\n  delay(10);\n}\n";
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board(id: &str) -> &'static Board {
+        BOARDS.iter().find(|b| b.id == id).unwrap()
+    }
+    fn comp(id: &str) -> Component {
+        COMPONENTS.iter().find(|c| c.id == id).unwrap().clone()
+    }
+    fn pin_map(d: &Design, idx: usize) -> Vec<(String, String)> {
+        d.assigned[idx].pins.clone()
+    }
+
+    #[test]
+    fn lcd_ili9341_exact_firmware_pins_on_s3_n8r2() {
+        let d = assign(board("s3-n8r2"), &[comp("lcd-ili9341")]);
+        assert_eq!(
+            pin_map(&d, 0),
+            vec![
+                ("MOSI".into(), "GPIO11 (MOSI)".into()),
+                ("SCK".into(), "GPIO12 (SCK)".into()),
+                ("MISO".into(), "GPIO13 (MISO)".into()),
+                ("CS".into(), "GPIO10 (CS)".into()),
+                ("DC".into(), "GPIO14".into()),
+                ("RST".into(), "GPIO21".into()),
+                ("BL".into(), "GPIO48".into()),
+                ("T_CS".into(), "GPIO15".into()),
+            ]
+        );
+        assert!(d.warnings.is_empty(), "warnings: {:?}", d.warnings);
+        // Satu sumber assignment: wiring.md + sketch memakai map yang sama.
+        let md = wiring_markdown(board("s3-n8r2"), &d, &POWER[0], &[]);
+        assert!(md.contains("| CS | GPIO10 (CS) |"), "{md}");
+        assert!(md.contains("| T_CS | GPIO15 |"), "{md}");
+        let ino = sketch(board("s3-n8r2"), &d, false, "");
+        assert!(ino.contains("#define PIN_LCD_ILI9341_CS 10"), "{ino}");
+        assert!(ino.contains("#define PIN_LCD_ILI9341_T_CS 15"), "{ino}");
+        assert!(ino.contains("#define PIN_LCD_ILI9341_BL 48"), "{ino}");
+    }
+
+    #[test]
+    fn lcd_st7789_exact_firmware_pins_on_s3_n8r2() {
+        let d = assign(board("s3-n8r2"), &[comp("lcd-st7789")]);
+        let m = pin_map(&d, 0);
+        assert_eq!(m[3], ("CS".into(), "GPIO10 (CS)".into()));
+        assert_eq!(m[4], ("DC".into(), "GPIO14".into()));
+        assert_eq!(m[5], ("RST".into(), "GPIO21".into()));
+        assert_eq!(m[6], ("BL".into(), "GPIO48".into()));
+        assert!(d.warnings.is_empty(), "warnings: {:?}", d.warnings);
+    }
+
+    #[test]
+    fn other_components_do_not_steal_lcd_pins() {
+        // Relay dipilih sebelum LCD: pin LCD tetap dicadangkan.
+        let d = assign(board("s3-n8r2"), &[comp("relay-4ch"), comp("lcd-ili9341")]);
+        let lcd = pin_map(&d, 1);
+        assert_eq!(lcd[3].1, "GPIO10 (CS)");
+        assert_eq!(lcd[7].1, "GPIO15");
+        for (_, g) in pin_map(&d, 0) {
+            assert!(
+                !["GPIO10", "GPIO14", "GPIO15", "GPIO21", "GPIO48"]
+                    .iter()
+                    .any(|r| g.starts_with(r)),
+                "relay merebut pin LCD: {g}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_plain_component_assignment_unchanged() {
+        let d = assign(board("s3-n8r2"), &[comp("relay-1ch")]);
+        assert_eq!(pin_map(&d, 0), vec![("IN".into(), "GPIO4".into())]);
+        let d = assign(board("s3-n8r2"), &[comp("rc522")]);
+        let m = pin_map(&d, 0);
+        assert_eq!(m[0].1, "GPIO12 (SCK)");
+        assert_eq!(m[1].1, "GPIO11 (MOSI)");
+        assert_eq!(m[2].1, "GPIO13 (MISO)");
+        assert_eq!(m[3].1, "GPIO4 (CS)");
+    }
+
+    #[test]
+    fn second_lcd_falls_back_with_warning() {
+        let d = assign(board("s3-n8r2"), &[comp("lcd-ili9341"), comp("lcd-ili9341")]);
+        assert_eq!(pin_map(&d, 0)[3].1, "GPIO10 (CS)");
+        assert_ne!(pin_map(&d, 1)[3].1, "GPIO10 (CS)");
+        assert!(!d.warnings.is_empty());
+    }
 }
