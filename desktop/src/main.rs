@@ -1322,7 +1322,9 @@ fn asset_for(comp_id: &str) -> &'static str {
         "rain" => "rain",
         "acs712" => "acs712",
         "mosfet" => "buck",
-        "dfplayer" => "dfplayer",
+        // Audio DSP: belum ada foto realistis — fallback kotak nama (tanpa fabrikasi foto)
+        "dfplayer" | "dac-pcm5102" | "adc-pcm1808" | "codec-pcm3168"
+        | "amp-max98357a" | "codec-es8388" => "dfplayer",
         _ => "bme280",
     }
 }

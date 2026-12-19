@@ -8,6 +8,7 @@ pub enum PinKind {
     I2c,  // berbagi bus SDA/SCL
     Spi,  // berbagi MOSI/SCK/MISO, CS sendiri
     Uart, // pasangan TX/RX
+    I2s,  // audio: BCK/WS berbagi, DIN/DOUT per modul
 }
 
 #[derive(Clone)]
@@ -239,6 +240,27 @@ pub const COMPONENTS: &[Component] = &[
         pins:&[p("RX",Uart),p("TX",Uart)], vcc:"5V", current_ma:200,
         note:"UART 9600. RX modul <- TX ESP32 lewat resistor 1k. Speaker 3W langsung SPK1/SPK2, atau DAC_R/L ke amplifier. microSD FAT32, file di folder /mp3/0001.mp3 dst. Supply 5V stabil, tambah kapasitor 470uF bila suara pecah/reset.",
         lib:"DFRobotDFPlayerMini", snippet:"dfSerial.begin(9600, SERIAL_8N1, {PIN:TX}, {PIN:RX}); dfPlayer.begin(dfSerial); dfPlayer.volume(20); // dfPlayer.play(1);", pin_order:"VCC · RX · TX · DAC_R · DAC_L · SPK1 · GND · SPK2 | Sisi lain: IO1 · GND · IO2 · ADKEY1 · ADKEY2 · USB+ · USB- (DFPlayer Mini)" },
+    // ---------- Audio DSP (ADC/DAC I2S) ----------
+    Component { id:"dac-pcm5102", name:"DAC PCM5102 I2S stereo (RCA out)", category:"Audio DSP",
+        pins:&[p("BCK",I2s),p("WS",I2s),pp("DIN",I2s,16)], vcc:"3V3", current_ma:25,
+        note:"DAC stereo line-out ke input ampli (RCA L/R), bukan langsung speaker. Di ESP32-S3 pin desain DSP: BCK GPIO6, WS GPIO7, DIN GPIO16 (tidak bentrok LCD 10-15/21/48). SCK modul ke GND (mode PLL, tanpa MCLK), FMT ke GND (format I2S), XSMT ke 3V3 agar tidak mute, FLT/DEMP ke GND. Supply 3.3V bersih + ground satu titik dengan ampli agar tidak dengung. Untuk 5.1 perlu 3 DAC dan clock BCK/WS satu sumber bersama; sinkronisasi 3 jalur data perlu diperhatikan (PCM5102 tidak support TDM).",
+        lib:"driver/i2s_std.h (ESP-IDF)", snippet:"// I2S TX: BCK={PIN:BCK} WS={PIN:WS} DIN={PIN:DIN}, 48kHz; SCK modul=GND (PLL), XSMT=3V3", pin_order:"Header modul umum: SCK · BCK · DIN · LCK(WS) · GND · VIN | Solder jumper: FLT · DEMP · XSMT · FMT | Output: RCA L · RCA R (cek silkscreen modul ungu)" },
+    Component { id:"adc-pcm1808", name:"ADC PCM1808 I2S stereo line-in", category:"Audio DSP",
+        pins:&[p("BCK",I2s),p("WS",I2s),pp("DOUT",I2s,4)], vcc:"3V3/5V modul", current_ma:30,
+        note:"Line-in stereo dari Bluetooth receiver/mixer (RCA/3.5mm) untuk DSP. Di ESP32-S3 pin desain DSP: BCK GPIO6, WS GPIO7, DOUT GPIO4 — catatan GPIO4 juga dipakai pompa di layout ESPScope, pindahkan pompa bila ADC dipakai. Modul mode slave (clock dari ESP32), format I2S 24-bit; cek jumper FMT/MD0/MD1 di modul. Input maks sekitar 3Vrms, jangan masukkan output speaker/ampli. Ground analog satu titik, jauhkan kabel RCA dari supply switching.",
+        lib:"driver/i2s_std.h (ESP-IDF)", snippet:"// I2S RX: BCK={PIN:BCK} WS={PIN:WS} DOUT={PIN:DOUT}, 48kHz 24/32-bit", pin_order:"Header modul umum: 3.3V · GND · BCK · WS(LRCK) · DOUT · SCK | Input: RCA/3.5mm L · R (cek silkscreen; varian modul beda urutan)" },
+    Component { id:"codec-pcm3168", name:"Codec PCM3168 6ch DAC + 6ch ADC (TDM 5.1)", category:"Audio DSP",
+        pins:&[p("BCK",I2s),p("WS",I2s),pp("DIN",I2s,16),pp("DOUT",I2s,4),p("SDA",I2c),p("SCL",I2c)], vcc:"3V3 digital + 5V analog", current_ma:120,
+        note:"Satu chip untuk output 5.1 (6 DAC) + input 6 ADC lewat I2S/TDM satu jalur data + kontrol I2C/SPI. Ini jalur benar untuk DSP 5.1 per channel. Modul jadi PCM3168 LANGKA di pasaran lokal — umumnya rakit PCB sendiri / board eval, perlu layout analog rapi, clock MCLK, dan supply analog 5V bersih terpisah dari digital 3.3V. Di ESP32-S3: BCK GPIO6, WS GPIO7, DIN GPIO16, DOUT GPIO4, I2C SDA8/SCL9.",
+        lib:"driver/i2s_std.h (TDM) + I2C register", snippet:"// I2S TDM 6ch: BCK={PIN:BCK} WS={PIN:WS} DIN={PIN:DIN} DOUT={PIN:DOUT}; init register via I2C", pin_order:"Chip TQFP-64 (bukan modul header): pin analog VOUT1-6/VIN1-6 terpisah dari digital BCK/LRCK/DIN/DOUT/MCLK + kontrol SDA/SCL — wajib ikut datasheet PCM3168 saat desain PCB" },
+    Component { id:"amp-max98357a", name:"Amplifier I2S MAX98357A DAC 3W (speaker langsung)", category:"Audio DSP",
+        pins:&[p("BCK",I2s),p("WS",I2s),pp("DIN",I2s,16)], vcc:"5V", current_ma:500,
+        note:"DAC + amplifier Class-D mono 3W, speaker 4-8 ohm langsung ke terminal SPK (jangan ground-kan salah satu kabel speaker, output bridge). Stereo perlu 2 modul (atur SD_MODE/channel L/R). Di ESP32-S3: BCK GPIO6, WS GPIO7, DIN GPIO16. Supply 5V kuat + kapasitor 470-1000uF dekat modul; arus puncak speaker bisa >500mA. Gain diatur resistor GAIN/SD pin sesuai datasheet.",
+        lib:"driver/i2s_std.h (ESP-IDF)", snippet:"// I2S TX mono: BCK={PIN:BCK} WS={PIN:WS} DIN={PIN:DIN}; speaker ke SPK+/SPK-", pin_order:"Header modul umum (Adafruit): LRC(WS) · BCLK · DIN · GAIN · SD · GND · VIN | Terminal: SPK+ · SPK- (cek silkscreen)" },
+    Component { id:"codec-es8388", name:"Codec ES8388 stereo ADC+DAC I2C+I2S", category:"Audio DSP",
+        pins:&[p("BCK",I2s),p("WS",I2s),pp("DIN",I2s,16),pp("DOUT",I2s,4),p("SDA",I2c),p("SCL",I2c)], vcc:"3V3", current_ma:40,
+        note:"Codec stereo dua arah: line-in/mic ADC + line-out/headphone DAC dalam satu modul, kontrol register via I2C (alamat 0x10), audio via I2S. Cocok DSP stereo sisip (Bluetooth receiver -> ADC -> ESP32 -> DAC -> ampli) tanpa modul ADC/DAC terpisah. Di ESP32-S3: BCK GPIO6, WS GPIO7, DIN GPIO16, DOUT GPIO4, I2C SDA8/SCL9; sebagian modul butuh MCLK — cek silkscreen/dokumentasi modul. Init register wajib sebelum bunyi.",
+        lib:"driver/i2s_std.h + I2C register ES8388", snippet:"// I2S duplex: BCK={PIN:BCK} WS={PIN:WS} DIN={PIN:DIN} DOUT={PIN:DOUT}; init ES8388 via I2C 0x10", pin_order:"Header modul umum: 3.3V · GND · SDA · SCL · MCLK · BCK · WS · DIN · DOUT | Audio: LIN/RIN · LOUT/ROUT (cek silkscreen modul)" },
 ];
 
 #[derive(Clone)]
@@ -256,6 +278,7 @@ pub struct Board {
     pub adc1: &'static [u8],
     pub i2c: (u8, u8),       // SDA, SCL bawaan
     pub spi: (u8, u8, u8),   // MOSI, SCK, MISO bawaan
+    pub i2s: (u8, u8),       // BCK, WS audio bawaan (berbagi antar modul I2S)
     pub reserved: &'static str,
     pub pins_left: &'static [&'static str],  // urutan pin fisik kiri, atas->bawah (datasheet/silkscreen umum)
     pub pins_right: &'static [&'static str], // urutan pin fisik kanan, atas->bawah
@@ -265,42 +288,42 @@ pub const BOARDS: &[Board] = &[
     Board { id:"s3-n8r2", name:"ESP32-S3 N8R2 (DevKit)", chip:"ESP32-S3", flash_mb:8, psram_mb:2,
         wifi:"WiFi 2.4GHz + BLE5", note:"Board SPD yang sudah dibeli. PSRAM quad (QSPI). USB native GPIO19/20.",
         gpio:&[4,5,6,7,15,16,17,18,8,3,9,10,11,12,13,14,21,47,48,1,2,42,41,40,39,38,37,36,35],
-        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13),
+        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13), i2s:(6,7),
         reserved:"GPIO19/20 USB, 0 BOOT, 43/44 UART0, 26-32 flash/PSRAM", pins_left:&["3V3","RST","4","5","6","7","15","16","17","18","8","3","46","9","10","11","12","13","14","5V"], pins_right:&["GND","GND","2","43","44","42","41","40","39","38","37","36","35","0","45","48","47","21","20","19","GND"] },
     Board { id:"s3-n16r8", name:"ESP32-S3 N16R8", chip:"ESP32-S3", flash_mb:16, psram_mb:8,
         wifi:"WiFi 2.4GHz + BLE5", note:"PSRAM OPI 8MB, cocok LCD besar/kamera/dashboard berat.",
         gpio:&[4,5,6,7,15,16,17,18,8,3,9,10,11,12,13,14,21,47,48,1,2,42,41,40,39,38],
-        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13),
+        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13), i2s:(6,7),
         reserved:"GPIO19/20 USB, 0 BOOT, 43/44 UART0, 33-37 PSRAM OPI", pins_left:&["3V3","RST","4","5","6","7","15","16","17","18","8","3","46","9","10","11","12","13","14","5V"], pins_right:&["GND","GND","2","43","44","42","41","40","39","38","37","36","35","0","45","48","47","21","20","19","GND"] },
     Board { id:"s3-n8r8", name:"ESP32-S3 N8R8", chip:"ESP32-S3", flash_mb:8, psram_mb:8,
         wifi:"WiFi 2.4GHz + BLE5", note:"Flash 8MB PSRAM OPI 8MB.",
         gpio:&[4,5,6,7,15,16,17,18,8,3,9,10,11,12,13,14,21,47,48,1,2,42,41,40,39,38],
-        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13),
+        adc1:&[1,2,3,4,5,6,7,8,9,10], i2c:(8,9), spi:(11,12,13), i2s:(6,7),
         reserved:"GPIO19/20 USB, 0 BOOT, 43/44 UART0, 33-37 PSRAM OPI", pins_left:&["3V3","RST","4","5","6","7","15","16","17","18","8","3","46","9","10","11","12","13","14","5V"], pins_right:&["GND","GND","2","43","44","42","41","40","39","38","37","36","35","0","45","48","47","21","20","19","GND"] },
     Board { id:"s3-28-touch", name:"ESP32-S3 2.8\" TFT Touch (PanelForge)", chip:"ESP32-S3", flash_mb:16, psram_mb:8,
         wifi:"WiFi 2.4GHz + BLE5", note:"Board display terintegrasi: LCD SPI + touch kapasitif sudah terpasang (pin LCD/touch terpakai).",
         gpio:&[4,5,6,7,15,16,17,18,3,14,21,1,2,42,41,40,39,38],
-        adc1:&[1,2,3,4,5,6,7], i2c:(8,9), spi:(11,12,13),
+        adc1:&[1,2,3,4,5,6,7], i2c:(8,9), spi:(11,12,13), i2s:(6,7),
         reserved:"LCD MOSI11 SCK12 MISO13 CS10 DC14(?) BL48, touch I2C 8/9, USB 19/20", pins_left:&["3V3","4","5","6","7","15","16","17","18","3","14","21","GND"], pins_right:&["GND","2","42","41","40","39","38","1","GND","5V"] },
     Board { id:"cyd", name:"CYD ESP32-2432S028R 2.8\"", chip:"ESP32-WROOM-32", flash_mb:4, psram_mb:0,
         wifi:"WiFi 2.4GHz + BT/BLE", note:"LCD ILI9341 + touch resistif XPT2046 terintegrasi, tanpa PSRAM. Pin bebas sedikit (konektor P3/CN1).",
         gpio:&[22,27,35,21,25,26,32,33],
-        adc1:&[32,33,35], i2c:(22,27), spi:(13,14,12),
+        adc1:&[32,33,35], i2c:(22,27), spi:(13,14,12), i2s:(26,25),
         reserved:"LCD/touch/SD memakai banyak GPIO; 34/35/36/39 input-only", pins_left:&["P3: GND","P3: 35","P3: 22","P3: 21"], pins_right:&["CN1: GND","CN1: 27","CN1: 22","CN1: 35","SD: CS5 MOSI23 SCK18 MISO19"] },
     Board { id:"esp32-devkit", name:"ESP32 DevKit V1 (WROOM-32)", chip:"ESP32", flash_mb:4, psram_mb:0,
         wifi:"WiFi 2.4GHz + BT/BLE", note:"Klasik, pin banyak. ADC2 bentrok WiFi, strapping pin hati-hati.",
         gpio:&[4,5,13,14,16,17,18,19,21,22,23,25,26,27,32,33,12,15,2],
-        adc1:&[32,33,34,35,36,39], i2c:(21,22), spi:(23,18,19),
+        adc1:&[32,33,34,35,36,39], i2c:(21,22), spi:(23,18,19), i2s:(26,25),
         reserved:"GPIO6-11 flash, 0/2/12/15 strapping, 1/3 UART0, 34-39 input-only", pins_left:&["3V3","GND","15","2","4","16","17","5","18","19","21","RX0(3)","TX0(1)","22","23","GND"], pins_right:&["VIN","GND","13","12","14","27","26","25","33","32","35","34","39","36","EN"] },
     Board { id:"esp32-c3", name:"ESP32-C3 SuperMini/DevKit", chip:"ESP32-C3", flash_mb:4, psram_mb:0,
         wifi:"WiFi 2.4GHz + BLE5", note:"Kecil dan murah, GPIO sedikit. USB native GPIO18/19.",
         gpio:&[0,1,3,4,5,6,7,10,20,21],
-        adc1:&[0,1,2,3,4], i2c:(8,9), spi:(6,4,5),
+        adc1:&[0,1,2,3,4], i2c:(8,9), spi:(6,4,5), i2s:(10,7),
         reserved:"GPIO18/19 USB, 2/8/9 strapping, 11 flash", pins_left:&["5V","GND","3V3","4","3","2","1","0"], pins_right:&["5","6","7","8","9","10","20","21"] },
     Board { id:"esp32-c6", name:"ESP32-C6 DevKit", chip:"ESP32-C6", flash_mb:8, psram_mb:0,
         wifi:"WiFi 6 2.4GHz + BLE5 + Zigbee/Thread", note:"WiFi 6, cocok Matter/Thread. USB native GPIO12/13.",
         gpio:&[0,1,2,3,4,5,6,7,10,11,18,19,20,21,22,23],
-        adc1:&[0,1,2,3,4,5,6], i2c:(6,7), spi:(19,20,21),
+        adc1:&[0,1,2,3,4,5,6], i2c:(6,7), spi:(19,20,21), i2s:(10,11),
         reserved:"GPIO12/13 USB, 8/9 strapping, 24-30 flash", pins_left:&["3V3","2","3","4","5","6","7","GND"], pins_right:&["GND","16","17","18","19","20","21","22","23","5V"] },
 ];
 

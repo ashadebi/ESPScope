@@ -24,6 +24,20 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
     // bus bersama dicadangkan bila ada yang butuh
     let need_i2c = chosen.iter().any(|c| c.pins.iter().any(|p| p.kind == PinKind::I2c));
     let need_spi = chosen.iter().any(|c| c.pins.iter().any(|p| p.kind == PinKind::Spi));
+    let need_i2s = chosen.iter().any(|c| c.pins.iter().any(|p| p.kind == PinKind::I2s));
+    if need_i2s {
+        // Clock audio BCK/WS satu sumber bersama untuk semua modul I2S
+        // (ADC+DAC sinkron); DIN/DOUT tetap per modul.
+        for g in [board.i2s.0, board.i2s.1] {
+            if !used.contains(&g) { used.push(g); }
+        }
+        if !board.gpio.contains(&board.i2s.0) || !board.gpio.contains(&board.i2s.1) {
+            warnings.push(format!(
+                "Pin I2S BCK GPIO{} / WS GPIO{} mungkin tidak terekspos di {} — cek silkscreen board, sesuaikan wiring/firmware",
+                board.i2s.0, board.i2s.1, board.name
+            ));
+        }
+    }
     if need_i2c {
         used.push(board.i2c.0);
         used.push(board.i2c.1);
@@ -114,6 +128,7 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
                             "MISO" => format!("GPIO{g} (MISO)"),
                             _ => format!("GPIO{g} (CS)"),
                         },
+                        PinKind::I2s => format!("GPIO{g} ({})", pin.name),
                         _ => format!("GPIO{g}"),
                     })
                 }
@@ -154,6 +169,14 @@ pub fn assign(board: &Board, chosen: &[Component]) -> Design {
                         ));
                         "KEHABISAN ADC1".into()
                     }
+                },
+                PinKind::I2s => match pin.name {
+                    "BCK" => format!("GPIO{} (BCK)", board.i2s.0),
+                    "WS" => format!("GPIO{} (WS)", board.i2s.1),
+                    _ => match next_free(&mut used, false) {
+                        Some(g) => format!("GPIO{g} ({})", pin.name),
+                        None => "KEHABISAN PIN".into(),
+                    },
                 },
                 PinKind::Uart => match next_free(&mut used, false) {
                     Some(g) => format!("GPIO{g}"),
@@ -222,9 +245,9 @@ pub fn wiring_markdown(
     let mut s = String::new();
     s += &format!("# Desain otomatis — {}\n\n", board.name);
     s += &format!(
-        "- Chip: {} | Flash {}MB | PSRAM {}MB | {}\n- Pin terlarang/cadangan: {}\n- I2C bawaan: SDA GPIO{}, SCL GPIO{} | SPI: MOSI GPIO{}, SCK GPIO{}, MISO GPIO{}\n\n",
+        "- Chip: {} | Flash {}MB | PSRAM {}MB | {}\n- Pin terlarang/cadangan: {}\n- I2C bawaan: SDA GPIO{}, SCL GPIO{} | SPI: MOSI GPIO{}, SCK GPIO{}, MISO GPIO{} | I2S audio: BCK GPIO{}, WS GPIO{} (clock bersama)\n\n",
         board.chip, board.flash_mb, board.psram_mb, board.wifi, board.reserved,
-        board.i2c.0, board.i2c.1, board.spi.0, board.spi.1, board.spi.2
+        board.i2c.0, board.i2c.1, board.spi.0, board.spi.1, board.spi.2, board.i2s.0, board.i2s.1
     );
     s += &format!(
         "## Urutan pin board (atas ke bawah, cocokkan silkscreen fisik)\n\n- Kiri: {}\n- Kanan: {}\n\n",
@@ -292,6 +315,10 @@ pub fn sketch(
     }
     if need_spi {
         s += "#include <SPI.h>\n";
+    }
+    let need_i2s = design.assigned.iter().any(|a| a.comp.pins.iter().any(|p| p.kind == PinKind::I2s));
+    if need_i2s {
+        s += "#include <driver/i2s_std.h>  // audio I2S: BCK/WS clock bersama, DIN/DOUT per modul\n";
     }
     s += "\n// ---- Pin hasil auto-assign ----\n";
     for a in &design.assigned {
@@ -426,6 +453,77 @@ mod tests {
         assert_eq!(m[1].1, "GPIO11 (MOSI)");
         assert_eq!(m[2].1, "GPIO13 (MISO)");
         assert_eq!(m[3].1, "GPIO4 (CS)");
+    }
+
+    #[test]
+    fn catalog_has_audio_adc_dac_components() {
+        assert_eq!(COMPONENTS.len(), 53);
+        for id in ["dac-pcm5102", "adc-pcm1808", "codec-pcm3168", "amp-max98357a", "codec-es8388"] {
+            let c = comp(id);
+            assert_eq!(c.category, "Audio DSP", "{id}");
+            assert!(c.pins.iter().any(|p| p.name == "BCK" && p.kind == PinKind::I2s), "{id} BCK");
+            assert!(c.pins.iter().any(|p| p.name == "WS" && p.kind == PinKind::I2s), "{id} WS");
+        }
+    }
+
+    #[test]
+    fn i2s_adc_dac_shared_clock_no_lcd_conflict_on_s3() {
+        // DSP sisip stereo + LCD sekaligus: BCK6/WS7 bersama, DIN16, DOUT4,
+        // tidak merebut pin LCD 10-15/21/48.
+        let d = assign(board("s3-n8r2"), &[comp("adc-pcm1808"), comp("dac-pcm5102"), comp("lcd-ili9341")]);
+        assert_eq!(pin_map(&d, 0), vec![
+            ("BCK".into(), "GPIO6 (BCK)".into()),
+            ("WS".into(), "GPIO7 (WS)".into()),
+            ("DOUT".into(), "GPIO4 (DOUT)".into()),
+        ]);
+        assert_eq!(pin_map(&d, 1), vec![
+            ("BCK".into(), "GPIO6 (BCK)".into()),
+            ("WS".into(), "GPIO7 (WS)".into()),
+            ("DIN".into(), "GPIO16 (DIN)".into()),
+        ]);
+        let lcd = pin_map(&d, 2);
+        assert_eq!(lcd[3].1, "GPIO10 (CS)");
+        assert_eq!(lcd[7].1, "GPIO15");
+        assert!(d.warnings.is_empty(), "warnings: {:?}", d.warnings);
+        // Export konsisten dengan assignment yang sama.
+        let md = wiring_markdown(board("s3-n8r2"), &d, &POWER[0], &[]);
+        assert!(md.contains("| DIN | GPIO16 (DIN) |"), "{md}");
+        assert!(md.contains("I2S audio: BCK GPIO6, WS GPIO7"), "{md}");
+        let ino = sketch(board("s3-n8r2"), &d, false, "");
+        assert!(ino.contains("#define PIN_DAC_PCM5102_DIN 16"), "{ino}");
+        assert!(ino.contains("#define PIN_ADC_PCM1808_DOUT 4"), "{ino}");
+        assert!(ino.contains("driver/i2s_std.h"), "{ino}");
+    }
+
+    #[test]
+    fn i2s_three_dac_share_clock_distinct_data() {
+        // 3x PCM5102 (5.1): clock bersama, DIN pertama GPIO16, berikutnya
+        // pin bebas berbeda (bukan bentrok diam-diam) + peringatan.
+        let d = assign(board("s3-n8r2"), &[comp("dac-pcm5102"), comp("dac-pcm5102"), comp("dac-pcm5102")]);
+        let dins: Vec<String> = (0..3).map(|i| pin_map(&d, i)[2].1.clone()).collect();
+        assert_eq!(dins[0], "GPIO16 (DIN)");
+        assert_ne!(dins[1], dins[0]);
+        assert_ne!(dins[2], dins[0]);
+        assert_ne!(dins[1], dins[2]);
+        for i in 0..3 {
+            assert_eq!(pin_map(&d, i)[0].1, "GPIO6 (BCK)");
+            assert_eq!(pin_map(&d, i)[1].1, "GPIO7 (WS)");
+        }
+        assert!(!d.warnings.is_empty(), "DIN pengganti harus diperingatkan");
+    }
+
+    #[test]
+    fn i2s_codec_and_amp_assignment() {
+        let d = assign(board("s3-n8r2"), &[comp("codec-es8388")]);
+        let m = pin_map(&d, 0);
+        assert_eq!(m[2].1, "GPIO16 (DIN)");
+        assert_eq!(m[3].1, "GPIO4 (DOUT)");
+        assert_eq!(m[4].1, "GPIO8 (SDA)");
+        assert_eq!(m[5].1, "GPIO9 (SCL)");
+        let d = assign(board("s3-n8r2"), &[comp("amp-max98357a"), comp("relay-1ch")]);
+        assert_eq!(pin_map(&d, 0)[2].1, "GPIO16 (DIN)");
+        // Relay tidak merebut clock/data I2S (6/7/16).
+        assert!(!["GPIO6", "GPIO7", "GPIO16"].iter().any(|r| pin_map(&d, 1)[0].1.starts_with(r)));
     }
 
     #[test]
