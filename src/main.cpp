@@ -609,6 +609,7 @@ static String jsonStatus() {
   j += "\"weather\":" + weatherJson() + ",";
   j += "\"air\":" + airJson() + ",";
   j += "\"crypto\":" + cryptoJson() + ",";
+  j += "\"dsp\":null,";  // board DSP terpisah; binding dsp.* tampil -- di sini
   j += "\"gpio\":{";
   // Pin aman umum selalu dilaporkan (bind gpio.N di Display Mode langsung
   // jalan); nilai terlacak (switch/toggle) menang atas bacaan mentah.
@@ -824,6 +825,11 @@ function bindText(b){
   case "air.aqi":return airNum("aqi")===null?"--":String(Math.round(airNum("aqi")));
   case "crypto.btc":return money(st.crypto?st.crypto.btc:null);
   case "crypto.eth":return money(st.crypto?st.crypto.eth:null);
+  case "dsp.vol":return st.dsp?num(st.dsp.vol).toFixed(1)+" dB":"--";
+  case "dsp.eq1":case "dsp.eq2":case "dsp.eq3":case "dsp.eq4":case "dsp.eq5":
+   return (st.dsp&&st.dsp.eq)?num(st.dsp.eq[+b.slice(6)-1]).toFixed(1)+" dB":"--";
+  case "dsp.xo_freq":return st.dsp?Math.round(num(st.dsp.xo_freq))+" Hz":"--";
+  case "dsp.mode":return st.dsp?(st.dsp.mode||"--"):"--";
   default:return "-";}}
 function bindNum(b){
  const gp=gpioPin(b);
@@ -852,6 +858,10 @@ function bindNum(b){
   case "air.aqi":return airNum("aqi");
   case "crypto.btc":return st.crypto?num(st.crypto.btc):null;
   case "crypto.eth":return st.crypto?num(st.crypto.eth):null;
+  case "dsp.vol":return st.dsp?num(st.dsp.vol):null;
+  case "dsp.eq1":case "dsp.eq2":case "dsp.eq3":case "dsp.eq4":case "dsp.eq5":
+   return (st.dsp&&st.dsp.eq)?num(st.dsp.eq[+b.slice(6)-1]):null;
+  case "dsp.xo_freq":return st.dsp?num(st.dsp.xo_freq):null;
   default:return null;}}
 function normalize(l){
  if(l&&Array.isArray(l.screens)&&l.screens.length)
@@ -1154,7 +1164,8 @@ static const char DEFAULT_LAYOUT[] PROGMEM = R"JSON(
 // mqtt.broker mqtt.last weather.temp weather.hum weather.cond weather.wind
 // weather.city weather.today_max weather.today_min weather.tomorrow_cond
 // weather.tomorrow_max weather.tomorrow_min air.pm25 air.pm10 air.aqi
-// crypto.btc crypto.eth
+// crypto.btc crypto.eth dsp.vol dsp.eq1 dsp.eq2 dsp.eq3 dsp.eq4 dsp.eq5
+// dsp.xo_freq dsp.mode (board DSP terpisah, di sini --)
 static int gpioBindPin(const String& bind) {
   if (!bind.startsWith("gpio.")) return -1;
   String n = bind.substring(5);
@@ -1212,6 +1223,9 @@ static String bindText(const String& bind) {
   if (bind == "air.aqi") return isnan(airAqi) ? String("--") : String(airAqi, 0);
   if (bind == "crypto.btc") return moneyStr(cryptoBtc);
   if (bind == "crypto.eth") return moneyStr(cryptoEth);
+  if (bind == "dsp.vol" || bind == "dsp.eq1" || bind == "dsp.eq2" ||
+      bind == "dsp.eq3" || bind == "dsp.eq4" || bind == "dsp.eq5" ||
+      bind == "dsp.xo_freq" || bind == "dsp.mode") return "--";
   return "-";
 }
 
@@ -1240,6 +1254,9 @@ static float bindNum(const String& bind) {
   if (bind == "air.aqi") return isnan(airAqi) ? 0 : airAqi;
   if (bind == "crypto.btc") return isnan(cryptoBtc) ? 0 : cryptoBtc;
   if (bind == "crypto.eth") return isnan(cryptoEth) ? 0 : cryptoEth;
+  if (bind == "dsp.vol" || bind == "dsp.eq1" || bind == "dsp.eq2" ||
+      bind == "dsp.eq3" || bind == "dsp.eq4" || bind == "dsp.eq5" ||
+      bind == "dsp.xo_freq") return 0;
   return 0;
 }
 

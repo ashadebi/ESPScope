@@ -76,6 +76,16 @@ const BINDINGS: &[(&str, &[(&str, &str)])] = &[
         ("crypto.btc", "Harga Bitcoin (BTC)"),
         ("crypto.eth", "Harga Ethereum (ETH)"),
     ]),
+    ("DSP Audio", &[
+        ("dsp.vol", "Volume DSP (dB)"),
+        ("dsp.eq1", "EQ band 1 gain (dB)"),
+        ("dsp.eq2", "EQ band 2 gain (dB)"),
+        ("dsp.eq3", "EQ band 3 gain (dB)"),
+        ("dsp.eq4", "EQ band 4 gain (dB)"),
+        ("dsp.eq5", "EQ band 5 gain (dB)"),
+        ("dsp.xo_freq", "Frekuensi crossover DSP"),
+        ("dsp.mode", "Mode DSP (stereo/5.1)"),
+    ]),
     ("MQTT", &[
         ("mqtt.topic", "Topic MQTT"),
         ("mqtt.broker", "Broker MQTT"),
@@ -136,6 +146,14 @@ fn binding_sample(bind: &str, status_ok: bool, status: &str, ip: &str) -> String
         "air.aqi" => "58".into(),
         "crypto.btc" => "$97,123".into(),
         "crypto.eth" => "$3,421".into(),
+        "dsp.vol" => "-6.0 dB".into(),
+        "dsp.eq1" => "+3.0 dB".into(),
+        "dsp.eq2" => "+1.0 dB".into(),
+        "dsp.eq3" => "0.0 dB".into(),
+        "dsp.eq4" => "+1.5 dB".into(),
+        "dsp.eq5" => "+2.0 dB".into(),
+        "dsp.xo_freq" => "120 Hz".into(),
+        "dsp.mode" => "5.1".into(),
         "mqtt.topic" => "espscope/telemetry".into(),
         "mqtt.broker" => "broker.hivemq.com".into(),
         "mqtt.last" => "OK 12 dtk lalu".into(),
@@ -170,6 +188,7 @@ enum Msg {
     IpDetected(Option<(String, String)>, bool), // (ip, sumber), force
     LayoutImported(Result<ImportedLayout, String>),
     BoardNameResult(Result<String, String>),
+    DspResult(Result<DspState, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -182,6 +201,7 @@ enum Tab {
     Flash,
     Wiring,
     Alert,
+    Dsp,
 }
 
 #[derive(Clone)]
@@ -253,6 +273,20 @@ fn layout_templates() -> Vec<(&'static str, &'static str, Vec<LayoutWidget>)> {
         lw("value", "IP", "wifi.ip", 10.0, 192.0, 300.0, 40.0),
     ];
     board[3].min = -90.0; board[3].max = -30.0;
+    let mut dsp = vec![
+        lw("text", "DSP Audio", "", 10.0, 8.0, 190.0, 28.0),
+        lw("value", "Mode", "dsp.mode", 210.0, 8.0, 100.0, 28.0),
+        lw("gauge", "Volume", "dsp.vol", 10.0, 44.0, 300.0, 52.0),
+        lw("gauge", "EQ1", "dsp.eq1", 10.0, 104.0, 56.0, 64.0),
+        lw("gauge", "EQ2", "dsp.eq2", 70.0, 104.0, 56.0, 64.0),
+        lw("gauge", "EQ3", "dsp.eq3", 130.0, 104.0, 56.0, 64.0),
+        lw("gauge", "EQ4", "dsp.eq4", 190.0, 104.0, 56.0, 64.0),
+        lw("gauge", "EQ5", "dsp.eq5", 250.0, 104.0, 60.0, 64.0),
+        lw("value", "Crossover", "dsp.xo_freq", 10.0, 176.0, 145.0, 52.0),
+        lw("value", "IP", "wifi.ip", 165.0, 176.0, 145.0, 52.0),
+    ];
+    dsp[2].min = -60.0; dsp[2].max = 0.0;
+    for i in 3..8 { dsp[i].min = -12.0; dsp[i].max = 12.0; }
     vec![
         ("SPD Monitor", "Utama", vec![
             lw("text", "SPD Monitor", "", 10.0, 8.0, 300.0, 28.0),
@@ -265,6 +299,7 @@ fn layout_templates() -> Vec<(&'static str, &'static str, Vec<LayoutWidget>)> {
         ("Dashboard Sensor", "Sensor", sensor),
         ("Jam + WiFi", "Jam", jam),
         ("Kesehatan Board", "Board", board),
+        ("DSP Audio", "DSP", dsp),
     ]
 }
 fn hex_color(hex: &str) -> Option<egui::Color32> {
@@ -453,6 +488,71 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+#[derive(Clone)]
+struct DspState {
+    vol: f32, lim: f32, eq: [f32; 5], xo_on: bool, xo_freq: f32,
+    delay: f32, delay_rear: f32, upmix: bool, ip: String, wifi_enabled: bool,
+    dac_level: [f32; 3], dac_mute: [bool; 3],
+}
+impl Default for DspState {
+    fn default() -> Self { DspState { vol: -6.0, lim: -1.0, eq: [0.0; 5],
+        xo_on: false, xo_freq: 120.0, delay: 0.0, delay_rear: 15.0,
+        upmix: false, ip: String::new(), wifi_enabled: false, dac_level: [0.0; 3], dac_mute: [false; 3] } }
+}
+fn json_f32(j: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{key}\":");
+    let rest = j.split(&pat).nth(1)?;
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.').collect();
+    num.parse().ok()
+}
+fn dsp_http(ip: &str, method: &str, path: &str, body: &str) -> Result<DspState, String> {
+    let addr = format!("{ip}:80");
+    let sock: std::net::SocketAddr = addr.parse().ok()
+        .or_else(|| std::net::ToSocketAddrs::to_socket_addrs(&addr.as_str()).ok()?.next())
+        .ok_or_else(|| format!("alamat tidak valid: {ip}"))?;
+    let mut s = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+        .map_err(|e| format!("tidak terhubung ke board DSP {ip}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = if method == "POST" {
+        format!("POST {path} HTTP/1.0\r\nHost: {ip}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    } else {
+        format!("GET {path} HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n")
+    };
+    s.write_all(req.as_bytes()).map_err(|e| format!("gagal kirim: {e}"))?;
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let json = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    if !json.contains("\"vol\"") {
+        return Err("respon bukan board DSP (cek IP / firmware DSP)".into());
+    }
+    let mut st = DspState::default();
+    st.vol = json_f32(json, "vol").unwrap_or(st.vol);
+    st.lim = json_f32(json, "lim").unwrap_or(st.lim);
+    if let Some(eq) = json.split("\"eq\":[").nth(1).and_then(|r| r.split(']').next()) {
+        for (i, v) in eq.split(',').enumerate().take(5) {
+            st.eq[i] = v.trim().parse().unwrap_or(0.0);
+        }
+    }
+    st.xo_on = json_bool(json, "xo_on");
+    st.xo_freq = json_f32(json, "xo_freq").unwrap_or(st.xo_freq);
+    st.delay = json_f32(json, "delay").unwrap_or(0.0);
+    st.delay_rear = json_f32(json, "delay_rear").unwrap_or(15.0);
+    st.upmix = json_num(json, "upmix") == 1;
+    st.wifi_enabled = json_bool(json, "wifi_enabled");
+    if let Some(v) = json.split("\"dac_level\":[").nth(1).and_then(|r| r.split(']').next()) {
+        for (i, x) in v.split(',').enumerate().take(3) {
+            st.dac_level[i] = x.trim().parse().unwrap_or(0.0);
+        }
+    }
+    if let Some(v) = json.split("\"dac_mute\":[").nth(1).and_then(|r| r.split(']').next()) {
+        for (i, x) in v.split(',').enumerate().take(3) {
+            st.dac_mute[i] = x.trim() == "true";
+        }
+    }
+    st.ip = json_str(json, "ip");
+    Ok(st)
+}
+
 struct App {
     tab: Tab,
     ip: String,
@@ -524,6 +624,10 @@ struct App {
     wx_city: String,
     wx_lat: String,
     wx_lon: String,
+    dsp_ip: String,
+    dsp: DspState,
+    dsp_status: String,
+    dsp_busy: bool,
 }
 
 impl App {
@@ -601,6 +705,10 @@ impl App {
             wx_city: "Surabaya".into(),
             wx_lat: "-7.2575".into(),
             wx_lon: "112.7521".into(),
+            dsp_ip: "espscope-dsp.local".into(),
+            dsp: DspState::default(),
+            dsp_status: String::new(),
+            dsp_busy: false,
         };
         app.refresh_ports();
         app.start_ip_detect(false); // auto-detect IP board di background
@@ -1429,6 +1537,18 @@ impl eframe::App for App {
                         Err(e) => self.layout_status = format!("gagal ambil layout dari board: {e}"),
                     }
                 }
+                Msg::DspResult(res) => {
+                    self.dsp_busy = false;
+                    match res {
+                        Ok(st) => {
+                            self.dsp_status = format!(
+                                "terhubung ke board DSP {} — mode {}, volume {:.1} dB",
+                                st.ip, if st.upmix { "5.1" } else { "stereo" }, st.vol);
+                            self.dsp = st;
+                        }
+                        Err(e) => self.dsp_status = format!("Gagal: {e}"),
+                    }
+                }
                 Msg::FlashDone(ok) => {
                     self.flashing = false;
                     self.push_log(if ok {
@@ -1454,6 +1574,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Flash, "Flash & Serial");
                 ui.selectable_value(&mut self.tab, Tab::Wiring, "Wiring");
                 ui.selectable_value(&mut self.tab, Tab::Alert, "Alert");
+                ui.selectable_value(&mut self.tab, Tab::Dsp, "DSP Audio");
             });
         });
 
@@ -2973,6 +3094,95 @@ impl eframe::App for App {
                      \x20 ERROR_WIRING dua-duanya tertutup (cek wiring)",
                 );
             }
+
+            Tab::Dsp => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("DSP Audio — EQ, crossover, upmix 5.1");
+                ui.label("Kontrol board DSP ESP32 (firmware esp32-dsp) lewat HTTP. Board DSP harus satu jaringan WiFi; alamat bawaan espscope-dsp.local.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("IP / host board DSP:");
+                    ui.add(egui::TextEdit::singleline(&mut self.dsp_ip).desired_width(220.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.dsp_busy, egui::Button::new("🔌 Konek / cek status")).clicked() {
+                        self.dsp_busy = true;
+                        let tx = self.tx.clone(); let ip = self.dsp_ip.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Msg::DspResult(dsp_http(&ip, "GET", "/api/dsp/status", "")));
+                        });
+                    }
+                    if self.dsp_busy { ui.weak("menghubungi board DSP…"); }
+                });
+                if !self.dsp_status.is_empty() { ui.label(&self.dsp_status); }
+                ui.horizontal(|ui| {
+                    ui.label("WiFi board DSP:");
+                    let mut wifi_on = self.dsp.wifi_enabled;
+                    let wifi_label = if wifi_on { "NYALA" } else { "MATI (default, audio senyap)" };
+                    if ui.checkbox(&mut wifi_on, wifi_label).changed() {
+                        if wifi_on {
+                            self.dsp_status = "WiFi board DSP mati tidak bisa dinyalakan via HTTP — kirim serial 'WIFI ON' atau tahan tombol BOOT 3 detik di board, lalu Konek lagi.".into();
+                        } else {
+                            self.dsp_busy = true;
+                            let tx = self.tx.clone(); let ip = self.dsp_ip.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Msg::DspResult(dsp_http(&ip, "POST", "/api/dsp/set", "wifi=0")));
+                            });
+                            self.dsp.wifi_enabled = false;
+                            self.dsp_status = "WiFi board DSP dimatikan. Nyalakan lagi via serial 'WIFI ON' / tahan BOOT 3 detik.".into();
+                        }
+                    }
+                });
+                ui.weak("Default WiFi DSP mati. Nyalakan: serial WIFI ON, atau tahan BOOT 3 detik. Matikan: toggle ini, serial WIFI OFF, atau BOOT 3 detik.");
+                ui.separator();
+                ui.horizontal(|ui| { ui.label("Volume (dB):");
+                    ui.add(egui::Slider::new(&mut self.dsp.vol, -60.0..=0.0).suffix(" dB")); });
+                for i in 0..5 {
+                    let freq = [100, 400, 1000, 4000, 10000][i];
+                    ui.horizontal(|ui| {
+                        ui.label(format!("EQ band {} ({} Hz):", i + 1, freq));
+                        ui.add(egui::Slider::new(&mut self.dsp.eq[i], -12.0..=12.0).suffix(" dB"));
+                    });
+                }
+                ui.horizontal(|ui| { ui.label("Crossover:");
+                    ui.checkbox(&mut self.dsp.xo_on, "aktif (split low/high)"); });
+                ui.horizontal(|ui| { ui.label("Frekuensi crossover (Hz):");
+                    ui.add(egui::Slider::new(&mut self.dsp.xo_freq, 40.0..=4000.0).logarithmic(true).suffix(" Hz")); });
+                ui.horizontal(|ui| { ui.label("Limiter threshold (dB):");
+                    ui.add(egui::Slider::new(&mut self.dsp.lim, -12.0..=0.0).suffix(" dB")); });
+                ui.horizontal(|ui| { ui.label("Delay rear/surround (ms):");
+                    ui.add(egui::Slider::new(&mut self.dsp.delay_rear, 0.0..=40.0).suffix(" ms")); });
+                ui.horizontal(|ui| { ui.label("Mode upmix:");
+                    ui.selectable_value(&mut self.dsp.upmix, false, "Stereo");
+                    ui.selectable_value(&mut self.dsp.upmix, true, "Upmix 5.1"); });
+                ui.weak("Mode 5.1 butuh 3 DAC PCM5102 / codec multichannel di board DSP; stereo cukup 1 DAC.");
+                ui.separator();
+                ui.strong("Kontrol 3 DAC PCM5102");
+                for (i, nama) in ["DAC1 — FL/FR (depan)", "DAC2 — C/SUB (tengah/sub)", "DAC3 — SL/SR (surround)"].iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{nama} level (dB):"));
+                        ui.add(egui::Slider::new(&mut self.dsp.dac_level[i], -30.0..=6.0).suffix(" dB"));
+                        ui.checkbox(&mut self.dsp.dac_mute[i], "mute");
+                    });
+                }
+                ui.weak("DAC1+DAC2 native (I2S0+I2S1, clock BCK/WS bersama). DAC3 belum native di satu ESP32 — level/mute tersimpan, output SL/SR butuh codec multichannel (PCM3168) atau ESP kedua.");
+                ui.add_space(6.0);
+                if ui.add_enabled(!self.dsp_busy, egui::Button::new("💾 Simpan ke board DSP")).clicked() {
+                    self.dsp_busy = true;
+                    let d = self.dsp.clone(); let ip = self.dsp_ip.clone(); let tx = self.tx.clone();
+                    let body = format!("vol={:.1}&lim={:.1}&eq1={:.1}&eq2={:.1}&eq3={:.1}&eq4={:.1}&eq5={:.1}&xo_on={}&xo_freq={:.0}&delay={:.1}&delay_rear={:.1}&upmix={}",
+                        d.vol, d.lim, d.eq[0], d.eq[1], d.eq[2], d.eq[3], d.eq[4],
+                        if d.xo_on { 1 } else { 0 }, d.xo_freq, d.delay, d.delay_rear,
+                        if d.upmix { 1 } else { 0 })
+                        + &format!("&dac1_level={:.1}&dac2_level={:.1}&dac3_level={:.1}&dac1_mute={}&dac2_mute={}&dac3_mute={}",
+                            d.dac_level[0], d.dac_level[1], d.dac_level[2],
+                            d.dac_mute[0] as u8, d.dac_mute[1] as u8, d.dac_mute[2] as u8);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::DspResult(dsp_http(&ip, "POST", "/api/dsp/set", &body)));
+                    });
+                }
+                });
+            }
             Tab::Alert => {
               egui::ScrollArea::vertical().id_salt("alert-page").auto_shrink([false,false]).show(ui, |ui| {
                 ui.heading("Alert — Telegram bot");
@@ -3438,7 +3648,7 @@ mod layout_import_tests {
                     "bind {b} tidak punya nilai contoh preview");
             }
         }
-        assert_eq!(n, 49);
+        assert_eq!(n, 57);
         // bind dinamis gpio.N
         assert!(fw.contains("gpioBindPin") && fw.contains("gpioPin"));
         assert_eq!(binding_sample("gpio.7", false, "", ""), "OFF");
