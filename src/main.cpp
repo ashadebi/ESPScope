@@ -1138,12 +1138,33 @@ static String mqttPublishTo(const String& topic, const String& payload);
 #include <LittleFS.h>
 #include <Wire.h>
 #include <time.h>
+#include <esp_wifi.h>  // cipher pairwise dari record scan (flag TKIP)
 
 static TFT_eSPI tft = TFT_eSPI();
 static String layoutJson;
 static bool blOn = true;
 static int layoutScreenIdx = 0;  // screen aktif (layout v2 multi-screen)
 static const int PIN_BL = 48;
+// Layar WiFi Scan: scan async berkala, auto-rotate dengan layout
+static bool wifiScanShowing = false;  // true bila layar scan/detail tampil
+static bool wifiScanRunning = false;
+static uint32_t wifiScanLastStart = 0;
+static uint32_t wifiScreenToggle = 0;
+static int wifiScanCount = -1;
+// UI WiFi interaktif defensif: layout <-> scan <-> detail (audit saja,
+// tanpa cracking/handshake/deauth/connect-password).
+enum WifiUiMode { WIFI_UI_LAYOUT, WIFI_UI_SCAN, WIFI_UI_DETAIL };
+static WifiUiMode wifiUiMode = WIFI_UI_LAYOUT;
+static int wifiSel = 0;                    // pilihan di daftar scan
+static uint32_t wifiLastInteract = 0;      // input terakhir (BOOT/touch)
+struct WifiScanEntry {
+  String ssid; String bssid; int rssi; int channel; int enc; int cipher;
+  bool hidden; bool dupSsid; int chanCount;
+};
+static WifiScanEntry wifiScanList[8];
+static int wifiScanListN = 0;
+static WifiScanEntry wifiDetail;           // snapshot AP yang dibuka
+static bool wifiDetailValid = false;
 
 static const char DEFAULT_LAYOUT[] PROGMEM = R"JSON(
 {"device":"esp32s3-n8r2-lcd","screen":"SPD","theme":"dark","widgets":[
@@ -1355,6 +1376,7 @@ static bool layoutValid(JsonDocument& doc, String& err) {
 }
 
 static void renderLayout() {
+  if (wifiScanShowing) return;  // layar WiFi Scan sedang tampil
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) {
     tft.fillScreen(TFT_BLACK);
@@ -1459,10 +1481,322 @@ static void registerSwitchPinsFromJson() {
   JsonDocument doc;
   if (!deserializeJson(doc, layoutJson)) registerSwitchPins(doc);
 }
+
+static const char* wifiEncShort(int enc) {
+  switch (enc) {
+    case WIFI_AUTH_OPEN: return "OPEN";
+    case WIFI_AUTH_WEP: return "WEP";
+    case WIFI_AUTH_WPA_PSK: return "WPA";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/2";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-E";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/3";
+    default: return "?";
+  }
+}
+static const char* wifiEncFull(int enc) {
+  switch (enc) {
+    case WIFI_AUTH_OPEN: return "Open (tanpa enkripsi)";
+    case WIFI_AUTH_WEP: return "WEP (lemah)";
+    case WIFI_AUTH_WPA_PSK: return "WPA1-PSK (lemah)";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2-PSK";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2-PSK campuran";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-Enterprise";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3-SAE";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3 campuran";
+    default: return "tidak dikenal";
+  }
+}
+static const char* wifiCipherName(int c) {
+  switch (c) {
+    case WIFI_CIPHER_TYPE_NONE: return "none";
+    case WIFI_CIPHER_TYPE_WEP40: return "WEP40";
+    case WIFI_CIPHER_TYPE_WEP104: return "WEP104";
+    case WIFI_CIPHER_TYPE_TKIP: return "TKIP";
+    case WIFI_CIPHER_TYPE_CCMP: return "CCMP/AES";
+    case WIFI_CIPHER_TYPE_TKIP_CCMP: return "TKIP+CCMP";
+    case WIFI_CIPHER_TYPE_GCMP: return "GCMP";
+    case WIFI_CIPHER_TYPE_GCMP256: return "GCMP256";
+    default: return "-";
+  }
+}
+// Flag audit defensif satu AP (teks pendek, kosong bila bersih)
+static String wifiAuditFlags(const WifiScanEntry& e) {
+  String f;
+  auto add = [&](const char* t) { if (!f.isEmpty()) f += " | "; f += t; };
+  if (e.enc == WIFI_AUTH_OPEN) add("OPEN tanpa enkripsi");
+  if (e.enc == WIFI_AUTH_WEP) add("WEP lemah");
+  if (e.enc == WIFI_AUTH_WPA_PSK) add("WPA1 lemah");
+  if (e.cipher == WIFI_CIPHER_TYPE_TKIP ||
+      e.cipher == WIFI_CIPHER_TYPE_TKIP_CCMP) add("TKIP aktif");
+  if (e.dupSsid) add("SSID kembar (BSSID beda)");
+  if (e.chanCount >= 4) add("channel padat");
+  if (e.hidden) add("SSID hidden");
+  return f;
+}
+static bool wifiEntryFlagged(const WifiScanEntry& e) {
+  return e.enc == WIFI_AUTH_OPEN || e.enc == WIFI_AUTH_WEP ||
+         e.enc == WIFI_AUTH_WPA_PSK || e.dupSsid || e.chanCount >= 4 ||
+         e.cipher == WIFI_CIPHER_TYPE_TKIP ||
+         e.cipher == WIFI_CIPHER_TYPE_TKIP_CCMP;
+}
+
+static void renderWifiScan() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString("WiFi Scan", 8, 6, 4);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  String hdr = wifiScanCount < 0 ? "scanning..." :
+               String(wifiScanCount) + " AP";
+  tft.drawRightString(hdr, 312, 10, 2);
+  tft.drawFastHLine(0, 36, 320, TFT_DARKGREY);
+  if (wifiScanListN == 0) {
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.drawString(wifiScanCount < 0 ? "Mencari jaringan..." : "Tidak ada AP",
+                   8, 60, 4);
+  } else {
+    if (wifiSel >= wifiScanListN) wifiSel = wifiScanListN - 1;
+    if (wifiSel < 0) wifiSel = 0;
+    for (int i = 0; i < wifiScanListN; i++) {
+      int y = 42 + i * 22;
+      auto& e = wifiScanList[i];
+      bool sel = (i == wifiSel);
+      uint16_t rowBg = sel ? (uint16_t)0x2D7F : TFT_BLACK;
+      if (sel) tft.fillRect(0, y - 2, 320, 22, rowBg);
+      String ssid = e.hidden ? "(hidden)" : e.ssid;
+      if (ssid.length() > 20) ssid = ssid.substring(0, 20);
+      uint16_t c = e.rssi >= -55 ? TFT_GREEN :
+                   e.rssi >= -70 ? TFT_YELLOW : TFT_ORANGE;
+      tft.setTextColor(sel ? TFT_WHITE : c, rowBg);
+      tft.drawString(String(sel ? ">" : " ") + String(i + 1) + ". " + ssid,
+                     6, y, 2);
+      if (wifiEntryFlagged(e)) {
+        tft.setTextColor(TFT_RED, rowBg);
+        tft.drawString("!", 196, y, 2);
+      }
+      tft.setTextColor(TFT_WHITE, rowBg);
+      String meta = String(e.rssi) + "dBm ch" + String(e.channel) +
+                    " " + wifiEncShort(e.enc);
+      tft.drawRightString(meta, 312, y, 2);
+    }
+  }
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.drawString("BOOT: tekan=pindah  tahan=detail  tap=detail", 8, 222, 1);
+}
+
+static void renderWifiDetail() {
+  tft.fillScreen(TFT_BLACK);
+  tft.fillRect(0, 0, 86, 34, (uint16_t)0x2D7F);
+  tft.setTextColor(TFT_WHITE, (uint16_t)0x2D7F);
+  tft.drawString("< Kembali", 8, 9, 2);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString("Detail AP", 96, 6, 4);
+  tft.drawFastHLine(0, 36, 320, TFT_DARKGREY);
+  if (!wifiDetailValid) {
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.drawString("Tidak ada AP dipilih", 8, 60, 4);
+    return;
+  }
+  const WifiScanEntry& e = wifiDetail;
+  int y = 44;
+  auto row = [&](const String& k, const String& v, uint16_t vc = TFT_WHITE) {
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.drawString(k, 8, y, 2);
+    tft.setTextColor(vc, TFT_BLACK);
+    String vv = v;
+    if (vv.length() > 30) vv = vv.substring(0, 30);
+    tft.drawString(vv, 92, y, 2);
+    y += 20;
+  };
+  row("SSID", e.hidden ? "(hidden)" : e.ssid);
+  row("BSSID", e.bssid);
+  row("Channel", String(e.channel) +
+      (e.chanCount > 1 ? "  (" + String(e.chanCount) + " AP di channel ini)"
+                       : ""));
+  row("RSSI", String(e.rssi) + " dBm",
+      e.rssi >= -55 ? TFT_GREEN : e.rssi >= -70 ? TFT_YELLOW : TFT_ORANGE);
+  row("Enkripsi", wifiEncFull(e.enc));
+  row("Cipher", wifiCipherName(e.cipher));
+  row("Hidden", e.hidden ? "ya" : "tidak");
+  y += 4;
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString("Audit:", 8, y, 2);
+  y += 20;
+  String flags = wifiAuditFlags(e);
+  if (flags.isEmpty()) {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.drawString("Tidak ada flag kelemahan terdeteksi", 8, y, 2);
+  } else {
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    // pecah flag per " | " jadi baris sendiri
+    int start = 0;
+    while (start < (int)flags.length() && y < 222) {
+      int sep = flags.indexOf(" | ", start);
+      String one = sep < 0 ? flags.substring(start)
+                           : flags.substring(start, sep);
+      tft.drawString("- " + one, 8, y, 2);
+      y += 18;
+      if (sep < 0) break;
+      start = sep + 3;
+    }
+  }
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.drawString("BOOT tekan / tap Kembali = balik ke daftar", 8, 222, 1);
+}
+
+static void wifiUiShow(WifiUiMode mode) {
+  wifiUiMode = mode;
+  wifiScanShowing = (mode != WIFI_UI_LAYOUT);
+  wifiScreenToggle = millis();
+  if (mode == WIFI_UI_SCAN) renderWifiScan();
+  else if (mode == WIFI_UI_DETAIL) renderWifiDetail();
+  else renderLayout();
+}
+static void wifiUiInteract() { wifiLastInteract = millis(); }
+static void wifiUiNext() {
+  wifiUiInteract();
+  if (wifiUiMode == WIFI_UI_LAYOUT) { wifiUiShow(WIFI_UI_SCAN); return; }
+  if (wifiUiMode == WIFI_UI_DETAIL) { wifiUiShow(WIFI_UI_SCAN); return; }
+  if (wifiScanListN > 0) wifiSel = (wifiSel + 1) % wifiScanListN;
+  renderWifiScan();
+}
+static void wifiUiOpenDetail(int idx) {
+  wifiUiInteract();
+  if (idx < 0 || idx >= wifiScanListN) return;
+  wifiSel = idx;
+  wifiDetail = wifiScanList[idx];
+  wifiDetailValid = true;
+  wifiUiShow(WIFI_UI_DETAIL);
+  addLog("wifi detail " + wifiDetail.ssid + " " + wifiDetail.bssid);
+}
+
+// Tombol BOOT GPIO0: singkat=pindah/balik, lama >800ms=buka detail.
+// GPIO0 strapping hanya saat boot; sesudah jalan aman jadi tombol.
+static void bootButtonPoll() {
+  static bool wasDown = false;
+  static uint32_t downAt = 0;
+  static bool longFired = false;
+  bool down = digitalRead(0) == LOW;
+  uint32_t now = millis();
+  if (down && !wasDown) { downAt = now; longFired = false; }
+  if (down && !longFired && now - downAt > 800) {
+    longFired = true;
+    wifiUiInteract();
+    if (wifiUiMode == WIFI_UI_SCAN) wifiUiOpenDetail(wifiSel);
+    else if (wifiUiMode == WIFI_UI_LAYOUT) wifiUiShow(WIFI_UI_SCAN);
+    else wifiUiShow(WIFI_UI_SCAN);  // detail: tahan = balik juga
+  }
+  if (!down && wasDown && !longFired && now - downAt > 30) wifiUiNext();
+  wasDown = down;
+}
+
+// Scan async tiap 15 dtk. Auto-rotate layout<->scan tiap 10 dtk hanya
+// bila 30 dtk tanpa interaksi; layar detail tidak di-rotate.
+static void wifiScanPoll() {
+  uint32_t now = millis();
+  bootButtonPoll();
+  if (wifiScreenToggle == 0) wifiScreenToggle = now;
+  if (wifiUiMode != WIFI_UI_DETAIL && now - wifiLastInteract > 30000 &&
+      now - wifiScreenToggle > 10000) {
+    wifiUiShow(wifiUiMode == WIFI_UI_SCAN ? WIFI_UI_LAYOUT : WIFI_UI_SCAN);
+  }
+  if (!wifiScanRunning && now - wifiScanLastStart > 15000) {
+    wifiScanLastStart = now;
+    int r = WiFi.scanNetworks(true);  // async, tidak blokir loop
+    wifiScanRunning = (r == WIFI_SCAN_RUNNING);
+    if (!wifiScanRunning)
+      Serial.printf("WIFI_SCAN start gagal r=%d\n", r);
+  }
+  if (wifiScanRunning) {
+    int n = WiFi.scanComplete();
+    if (n >= 0) {
+      wifiScanRunning = false;
+      wifiScanCount = n;
+      int m = min(n, 64);
+      // cipher pairwise dari record mentah (flag TKIP), best-effort
+      static wifi_ap_record_t recs[64];
+      uint16_t recN = (uint16_t)m;
+      bool haveRecs = esp_wifi_scan_get_ap_records(&recN, recs) == ESP_OK;
+      // urut RSSI terkuat, ambil 8 teratas; flag dihitung dari semua AP
+      int idx[64];
+      for (int i = 0; i < m; i++) idx[i] = i;
+      for (int i = 0; i < m; i++)
+        for (int j = i + 1; j < m; j++)
+          if (WiFi.RSSI(idx[j]) > WiFi.RSSI(idx[i])) {
+            int t = idx[i]; idx[i] = idx[j]; idx[j] = t;
+          }
+      String prevBssid = (wifiSel >= 0 && wifiSel < wifiScanListN)
+                             ? wifiScanList[wifiSel].bssid : String("");
+      wifiScanListN = min(m, 8);
+      for (int i = 0; i < wifiScanListN; i++) {
+        int k = idx[i];
+        WifiScanEntry& e = wifiScanList[i];
+        e.ssid = WiFi.SSID(k);
+        e.hidden = e.ssid.isEmpty();
+        e.bssid = WiFi.BSSIDstr(k);
+        e.rssi = WiFi.RSSI(k);
+        e.channel = WiFi.channel(k);
+        e.enc = (int)WiFi.encryptionType(k);
+        e.cipher = WIFI_CIPHER_TYPE_UNKNOWN;
+        if (haveRecs) {
+          for (int r2 = 0; r2 < (int)recN; r2++) {
+            char bs[18];
+            snprintf(bs, sizeof(bs), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     recs[r2].bssid[0], recs[r2].bssid[1], recs[r2].bssid[2],
+                     recs[r2].bssid[3], recs[r2].bssid[4], recs[r2].bssid[5]);
+            if (e.bssid.equalsIgnoreCase(bs)) {
+              e.cipher = (int)recs[r2].pairwise_cipher;
+              break;
+            }
+          }
+        }
+        e.dupSsid = false;
+        e.chanCount = 0;
+        for (int j = 0; j < m; j++) {
+          if (WiFi.channel(j) == e.channel) e.chanCount++;
+          if (j != k && !e.hidden && WiFi.SSID(j) == e.ssid &&
+              WiFi.BSSIDstr(j) != e.bssid)
+            e.dupSsid = true;
+        }
+      }
+      // pertahankan pilihan berdasarkan BSSID sebisa mungkin
+      if (!prevBssid.isEmpty()) {
+        for (int i = 0; i < wifiScanListN; i++)
+          if (wifiScanList[i].bssid == prevBssid) { wifiSel = i; break; }
+      }
+      if (wifiSel >= wifiScanListN) wifiSel = max(0, wifiScanListN - 1);
+      // segarkan snapshot detail bila AP yang sama masih terlihat
+      if (wifiDetailValid) {
+        for (int i = 0; i < wifiScanListN; i++)
+          if (wifiScanList[i].bssid == wifiDetail.bssid) {
+            wifiDetail = wifiScanList[i];
+            break;
+          }
+      }
+      Serial.printf("WIFI_SCAN n=%d top=%s %ddBm\n", n,
+                    wifiScanListN ? wifiScanList[0].ssid.c_str() : "-",
+                    wifiScanListN ? wifiScanList[0].rssi : 0);
+      WiFi.scanDelete();
+      if (wifiUiMode == WIFI_UI_SCAN) renderWifiScan();
+      else if (wifiUiMode == WIFI_UI_DETAIL) renderWifiDetail();
+    } else if (n == WIFI_SCAN_FAILED) {
+      wifiScanRunning = false;
+      Serial.println("WIFI_SCAN gagal");
+    }
+  }
+}
+
 static void lcdSetup() {
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   tft.init();
+  // Diagnostik: ID display via RDDID (0x04); 0x000000/0xFFFFFFFF = MISO
+  // tidak menjawab (kabel SDO/CS/SCL atau modul belum ter-init).
+  Serial.printf("LCD_ID=0x%08lX pins CS=%d DC=%d RST=%d MOSI=%d SCLK=%d "
+                "MISO=%d BL=%d TOUCH_CS=%d\n",
+                (unsigned long)tft.readcommand32(0x04), TFT_CS, TFT_DC,
+                TFT_RST, TFT_MOSI, TFT_SCLK, TFT_MISO, PIN_BL, TOUCH_CS);
   tft.setRotation(1);  // landscape 320x240
   // Kalibrasi touch XPT2046 bawaan modul 2.8" (sesuaikan bila meleset)
   uint16_t calData[5] = {275, 3620, 264, 3532, 1};
@@ -1476,6 +1810,9 @@ static void lcdSetup() {
   }
   if (layoutJson.isEmpty()) layoutJson = FPSTR(DEFAULT_LAYOUT);
   registerSwitchPinsFromJson();
+  pinMode(0, INPUT_PULLUP);  // tombol BOOT: navigasi UI WiFi
+  wifiLastInteract = millis();
+  wifiScanLastStart = millis() - 15000;  // scan pertama langsung
   renderLayout();
   addLog("LCD aktif, layout PanelForge siap (POST /layout)");
 }
@@ -1568,6 +1905,20 @@ static void registerSwitchPins(JsonDocument& doc) {
 
 static void handleTouchTap(int lx, int ly) {
   addLog("touch " + String(lx) + "," + String(ly));
+  wifiUiInteract();
+  if (wifiUiMode == WIFI_UI_DETAIL) {
+    if (lx < 90 && ly < 36) wifiUiShow(WIFI_UI_SCAN);  // area Kembali
+    delay(300);
+    return;
+  }
+  if (wifiUiMode == WIFI_UI_SCAN) {
+    for (int i = 0; i < wifiScanListN; i++) {
+      int y = 42 + i * 22;
+      if (ly >= y - 2 && ly < y + 20) { wifiUiOpenDetail(i); break; }
+    }
+    delay(300);
+    return;
+  }
   JsonDocument doc;
   if (deserializeJson(doc, layoutJson)) return;
   for (JsonObject w : layoutCurrentWidgets(doc)) {
@@ -2111,6 +2462,7 @@ void loop() {
 #ifdef WITH_LCD
   static uint32_t lastLcd = 0;
   if (millis() - lastLcd > 2000) { lastLcd = millis(); renderLayout(); }
+  wifiScanPoll();
   lcdTouchPoll();
 #endif
   static uint32_t last = 0;
